@@ -1803,7 +1803,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026112706</div>
+          <div class="brand-sub">v2026112901</div>
         </div>
       </div>
     </div>
@@ -18929,6 +18929,7 @@ async function confirmInbound(id){
   // 把本次选择写回采购单，便于台账/统计按目标仓口径归集
   if(p.targetWarehouse !== _inboundWh){ p.targetWarehouse = _inboundWh; }
   let allDone = true, anyIn = false;
+  const _inboundSkipped = []; // v2026112901：跳过/失败行明细（admin 提示用）
   const inputs = document.querySelectorAll('#inboundRows .ib-qty');
   const items = (p.items || []).map(function(it, i){
     const qty = Number(it.qty) || 0;
@@ -18962,14 +18963,30 @@ async function confirmInbound(id){
     const already = _purchasedAlready(p.id, it.productId);
     if(already >= target){ continue; }
     const realAdd = target - already;
+    // v2026112901：商品本地不存在（已删除/未同步）→ 跳过该行不中止整单；不推进 inboundQty，
+    // 商品恢复后该行仍可继续入库；结束时给 admin 弹 warning 明细。
+    const _prod = (DB.get('products') || []).find(function(x){ return x.id === it.productId; });
+    if(!_prod){
+      const _isTomb = Array.isArray(window._prodTombIds) && window._prodTombIds.indexOf(it.productId) >= 0;
+      _inboundSkipped.push((it.productName || it.productId) + '（' + (_isTomb ? '已删除' : '不存在/未同步') + '，未入 ' + Math.max(0, (Number(it.qty)||0) - oldInb) + ' 件）');
+      items[i] = Object.assign({}, it, { inboundQty: oldInb });
+      allDone = false;
+      continue;
+    }
     const batchNo = oldInb > 0 ? '（部分 第' + (oldInb + realAdd) + '件）' : '';
     // v20261103：加权平均成本需基于「入库前」的库存/成本快照（applyStockChange 会把库存写成新值，故先快照）
     // v2026110502：快照取「目标仓」对应库存桶（本仓=stockQty，他仓=warehouseStock[wh]），保证加权成本按入库仓口径计算。
-    const _pre = (DB.get('products') || []).find(function(x){ return x.id === it.productId; }) || {};
+    const _pre = _prod;
     const _oldQty = getWhStock(_pre, _inboundWh);
     const _oldCost = Number(_pre.cost) || 0;
     const r = await applyStockChange({ productId: it.productId, delta: realAdd, type: 'purchase', warehouse: _inboundWh, relId: p.id, remark: '采购入库' + batchNo + ' · ' + (p.supplierName||'') + ( _inboundWh !== '本仓' ? ' → '+ _inboundWh + '仓' : '') });
-    if(!r.ok){ showToast('入库失败：' + r.err, 'error', 4500); return; }
+    if(!r.ok){
+      // v2026112901：单行失败不再中止整单（旧行为 return 导致已成功行只加库存不落采购单），回退该行继续其余行
+      _inboundSkipped.push((it.productName || it.productId) + '（失败：' + (r.err || '入库失败') + '，未入 ' + Math.max(0, (Number(it.qty)||0) - oldInb) + ' 件）');
+      items[i] = Object.assign({}, it, { inboundQty: oldInb });
+      allDone = false;
+      continue;
+    }
     // v20261103：按「加权平均」回写采购成本，而非最后单价直接覆盖（采购成本口径）
     const productsNow = DB.get('products') || [];
     const pr = productsNow.find(function(x){ return x.id === it.productId; });
@@ -18989,8 +19006,13 @@ async function confirmInbound(id){
   }
   const newStatus = allDone ? 'inbound' : 'partial';
   purchases[idx] = Object.assign({}, p, { items: items, status: newStatus, inboundAt: allDone ? window.nowStr() : p.inboundAt, updatedAt: window.nowStr() });
+  // v2026112901：逐行落单——无论部分成功/跳过/失败都写回采购单，成功行的 inboundQty/流水不再悬空
   DB.set('purchases', purchases);
   closeModal();
+  if(_inboundSkipped.length){
+    showToast('⚠️ ' + _inboundSkipped.length + ' 行未入库（已跳过，不影响其余商品）：' + _inboundSkipped.join('；'), 'warning', 7000);
+    console.warn('[入库] 跳过/失败行:', _inboundSkipped);
+  }
   showToast(allDone ? '✓ 已全额入库，库存已增加' : '✓ 已部分入库（' + items.reduce(function(s,x){return s+(Number(x.inboundQty)||0);},0) + '/' + items.reduce(function(s,x){return s+(Number(x.qty)||0);},0) + '）', 'success', 3500);
   renderPurchases();
   try{ renderSidebar(); }catch(e){} // v2026110901：入库后立即刷新侧边栏采购角标
