@@ -1803,7 +1803,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026120101</div>
+          <div class="brand-sub">v2026120201</div>
         </div>
       </div>
     </div>
@@ -7112,6 +7112,9 @@ async function navigate(route){
   const t = routeTitles[route] || ['页面',''];
   document.getElementById('pageTitle').textContent = t[0];
   document.getElementById('pageSub').textContent = t[1];
+  // v2026120201：点「留仓订单」进入默认「待下单」Tab——进入即看到最近要发货的单（排序见 renderWarehouse）。
+  // 详情页返回/切前台刷新走 renderWarehouse 直调不经此，保留用户手动选的 Tab 不被打断。
+  if(route === 'warehouse') window._warehouseStatus = 'pending';
   // 商品管理页标题显示总数
   if(route === 'products'){
     const pc = (DB.get('products')||[]).length;
@@ -22402,7 +22405,19 @@ async function renderWarehouse(){
   if(whDateEnd){
     filtered = filtered.filter(function(o){ var d = _orderYmd(o); return d <= whDateEnd; });
   }
-  filtered = filtered.slice().sort(function(a,b){ return _createdAtDesc(a,b); });
+  // v2026120201：待下单 Tab 按发货日期（orderDate）升序——最近要发货的排最上（与列表「发货日期」列同字段）；
+  // 未设置发货日期的排最后（不紧急），同日期按创建时间倒序。其余 Tab 维持创建时间倒序不变。
+  if(statusKey === 'pending'){
+    filtered = filtered.slice().sort(function(a,b){
+      var da = a.orderDate || '', db2 = b.orderDate || '';
+      if(da && db2 && da !== db2) return (da < db2) ? -1 : 1;
+      if(da && !db2) return -1;
+      if(!da && db2) return 1;
+      return _createdAtDesc(a,b);
+    });
+  } else {
+    filtered = filtered.slice().sort(function(a,b){ return _createdAtDesc(a,b); });
+  }
 
   // KPI 四项（仅管理员可见）：统计全部「未完成」留仓订单（不含已完成/已反馈）：
   // ① 未完成订单总价 = Σ total；② 已实收总额 = 总价 − 未收尾款（已收回来的钱）；
