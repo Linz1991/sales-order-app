@@ -1803,7 +1803,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026112901</div>
+          <div class="brand-sub">v2026120101</div>
         </div>
       </div>
     </div>
@@ -2214,7 +2214,11 @@ const DB = {
   _ORDERS_COLS: 'id,status,type,total,items,customer_id,sales_id,sales_name,customer_name,contact,phone,region,address,remark,tracking_no,created_at,updated_at,confirmed_at,shipped_at,completed_at,feedback_at,synced_at,order_date,completion_date,images,payment_method,collected_amount,full_payment,deposit,final_payment,no_tracking,after_sale_loss,province,city,district,express_company,locked_by,locked_at,_deleted,_deleted_at,_deleted_by,outbound_remark,_stock_deducted', // v2026103102：补 _stock_deducted——拉取白名单漏了它，防重复扣减标记拉不回来、云端永远 false，管理员端云端优先覆盖会把本机 true 抹回 false，同一订单二次出库重复扣库存
   // products 增量白名单：v20260912 后云端已有 updated_at（335 行 0 null，line 2646 prodCols 已确认）。
   // auto_added 是本地标记（line 1662-1664 本地合并保留），云端无此列——不需进白名单。
-  _PRODUCTS_COLS: 'id,name,price,cost,status,category,created_at,updated_at,stock_qty,warn_qty', // stock_qty/warn_qty 已随 PRODUCT_STOCK_SQL 落库；warehouse_stock 不在硬编码里，改由 detectProductStockColumn（8783）在确认列存在后才并入白名单，保证「先部署后跑 SQL」也不报红。
+  // v2026120101：warehouse_stock 并入固定白名单（根因修复）——此前靠启动后 1.5s 的异步列探测成功才并入，
+  // 探测遇网络抖动/未完成时拉回的商品行缺该字段，_mergeById 整行覆盖会把本机正确的他仓库存抹成 undefined，
+  // 出库读 getWhStock=0 → 误判「他仓无此货」直发不扣（实测 11-25/11-30 两单漏扣 2 台）。
+  // 该列 2026-11-05 迁移已落库并全环境确认存在；探测保留为兜底（真缺列时从白名单剥离防 PGRST204）。
+  _PRODUCTS_COLS: 'id,name,price,cost,status,category,created_at,updated_at,stock_qty,warn_qty,warehouse_stock',
   // v20260910：首拉/游标丢失时（useInc=false）的窗口保护，避免一次性拉全表。
   // 30 天窗口：保证业务可见性（订单查询 90% 在 30 天内），同时把首拉流量从 ~700KB 降到 ~50-100KB。
   _initialSyncWindowDays: 30,
@@ -9718,8 +9722,17 @@ async function detectProductStockColumn(){
     if(window._prodHasWhStockCol === null){
       try{
         const _r = await window._sbpbClient.from('products').select('warehouse_stock').limit(1);
-        window._prodHasWhStockCol = (!_r.error) ? true : false;
-      }catch(_e){ window._prodHasWhStockCol = false; }
+        if(!_r.error){
+          window._prodHasWhStockCol = true;
+        }else if(_r.error && (_r.error.code === '42703' || _r.error.code === 'PGRST204' || /does not exist|Could not find the|PGRST204/i.test(String(_r.error.message || '')))){
+          window._prodHasWhStockCol = false; // 列真不存在（不应发生，迁移已跑）→ 从白名单剥离防 PGRST204
+        }else{
+          // v2026120101 修复（严重）：网络错误此前被当成「列不存在」永久 false → 本会话永不拉他仓库存，
+          // 出库误判「他仓无此货」直发不扣（11-25/11-30 实测漏扣）。现在复位探测标志，允许下次重试。
+          window._stockProbeStarted = false;
+          return null;
+        }
+      }catch(_e){ window._stockProbeStarted = false; return null; } // 网络异常：允许重试，不永久标记
     }
     // v2026102902 修复「采购已入库、商品管理库存却恒为 0」根因：
     //   商品拉取用的是显式白名单 DB._PRODUCTS_COLS，其中并不含 stock_qty / warn_qty。
@@ -9734,12 +9747,21 @@ async function detectProductStockColumn(){
         if(DB._PRODUCTS_COLS.indexOf('stock_qty') < 0) DB._PRODUCTS_COLS = DB._PRODUCTS_COLS + ',stock_qty';
         if(DB._PRODUCTS_COLS.indexOf('warn_qty') < 0) DB._PRODUCTS_COLS = DB._PRODUCTS_COLS + ',warn_qty';
       }
-      // v2026110502：他仓库存列（独立并入）
+      // v2026110502：他仓库存列（独立并入）——v2026120101 起该列已在固定白名单，此处仅在探测确认缺列时剥离兜底
       if(window._prodHasWhStockCol === true && DB._PRODUCTS_COLS.indexOf('warehouse_stock') < 0) DB._PRODUCTS_COLS = DB._PRODUCTS_COLS + ',warehouse_stock';
+      if(window._prodHasWhStockCol === false && DB._PRODUCTS_COLS.indexOf('warehouse_stock') >= 0) DB._PRODUCTS_COLS = DB._PRODUCTS_COLS.replace(/,?warehouse_stock/, '');
     }
-    if((window._prodHasStockCol === true || window._prodHasWhStockCol === true) && typeof DB !== 'undefined'){
-      if(typeof DB.loadProductsFromCloud === 'function' && !window._stockFullRefetchDone){
+    // v2026120101：stock_qty/warn_qty/warehouse_stock 三列已写死 _PRODUCTS_COLS，启动主拉取（当天首次
+    // 全量校正 + 日常增量）均带全列，探测成功后不再需要每次启动都 forceFull 全量重拉。
+    // 但保留「升级后首次」兜底：旧版设备（白名单缺列）当天可能已用旧白名单做过全量校正，本机历史行仍缺
+    // 他仓库存 → 升级后首次探测成功时按版本化 localStorage 键重拉一次补列，写键后该版本永不再拉。
+    if(typeof DB.loadProductsFromCloud === 'function' && !window._stockFullRefetchDone){
+      var _refetchKey = 'soms_stock_refetch_v2026120101';
+      var _needRefetch = true;
+      try{ _needRefetch = !localStorage.getItem(_refetchKey); }catch(e){}
+      if(_needRefetch){
         window._stockFullRefetchDone = true;
+        try{ localStorage.setItem(_refetchKey, '1'); }catch(e){}
         try{
           DB.loadProductsFromCloud({ forceFull: true }).then(function(){
             try{
@@ -9748,6 +9770,8 @@ async function detectProductStockColumn(){
             }catch(e){}
           }).catch(function(){});
         }catch(e){}
+      } else {
+        window._stockFullRefetchDone = true; // 本版本已补过列，标记避免每次进商品页重复判定
       }
     }
     if(typeof renderProducts === 'function') renderProducts(); // 探测完成后重渲染，使库存列/出入库按钮生效
@@ -17388,7 +17412,7 @@ function _productRowToSnake(p){
   }
   // v2026110502：他仓库存（warehouse_stock JSONB）。仅当云端已加该列才推送；
   // 本地无该字段时不传（保留云端原值）；有则原样上传对象（Supabase jsonb 接收对象）。
-  if(window._prodHasWhStockCol === true && p.warehouseStock !== undefined && p.warehouseStock !== null){
+  if((window._prodHasWhStockCol === true || (typeof DB !== 'undefined' && DB._PRODUCTS_COLS && DB._PRODUCTS_COLS.indexOf('warehouse_stock') >= 0)) && p.warehouseStock !== undefined && p.warehouseStock !== null){
     row.warehouse_stock = (typeof p.warehouseStock === 'object') ? p.warehouseStock : {};
   }
   // v20261029：利润成本独立字段——仅当云端已加该列才推送，否则 PGRST204 导致整条商品推送失败。
@@ -17478,7 +17502,7 @@ function setWhStock(product, wh, qty){
   if(_w === '本仓' || _w === 'default' || _w === '系统默认仓' || _w === '默认仓'){ product.stockQty = qty; return; }
   // v2026110502：云端尚未创建 warehouse_stock 列时，他仓库存推不上去（_productRowToSnake 会跳过该字段），
   // 换设备/清缓存即丢。这里提示一次，避免用户误以为已同步到云端。
-  if(window._prodHasWhStockCol !== true){
+  if(window._prodHasWhStockCol !== true && !(typeof DB !== 'undefined' && DB._PRODUCTS_COLS && DB._PRODUCTS_COLS.indexOf('warehouse_stock') >= 0)){
     if(!window._whStockWarned){
       window._whStockWarned = true;
       try{ showToast('⚠️ 他仓库存目前只保存在本机：云端还没有 warehouse_stock 列，请在 Supabase 执行 sql/warehouse_stock.sql','warning',7000); }catch(e){}
@@ -17522,7 +17546,9 @@ async function applyStockChange(opts){
   // v2026112301：推云门槛与实际改动列解耦——本仓改动看 _prodHasStockCol，他仓(warehouse_stock)
   // 改动看 _prodHasWhStockCol。此前只看前者：只建了 warehouse_stock 列（未建 stock_qty）时，
   // 他仓出入库/盘点只落本机、刷新即丢。任一相关列存在即可推送（函数内部按实际存在的列传值）。
-  const _needStockCol = isDefault ? window._prodHasStockCol === true : window._prodHasWhStockCol === true;
+  // v2026120101：他仓改动推送门槛放宽——warehouse_stock 已在固定白名单即视为可推（探测失败/未完成不再卡推送）。
+  const _whColOk = (window._prodHasWhStockCol === true || (typeof DB !== 'undefined' && DB._PRODUCTS_COLS && DB._PRODUCTS_COLS.indexOf('warehouse_stock') >= 0));
+  const _needStockCol = isDefault ? window._prodHasStockCol === true : _whColOk;
   if((_needStockCol || window._prodHasStockCol === true || window._prodHasWhStockCol === true) && window._sbpbClient){
     try{ await pushSingleProductToCloud(products[idx]); }catch(e){ console.warn('库存上推失败', e); }
   }
@@ -17830,6 +17856,7 @@ async function deductStockForOrder(order){
   if(!order || order._stockDeducted) return { ok:true, skipped:true };
   const items = Array.isArray(order.items) ? order.items : [];
   let anyFail = false, failMsg = '', negStock = false;
+  const _obNoDeduct = []; // v2026120101：他仓出库未扣库存的明细（给管理员警告用）
   for(let i=0;i<items.length;i++){
     const it = items[i];
     if(!it || !it.productId) continue;
@@ -17866,16 +17893,25 @@ async function deductStockForOrder(order){
           if(left > 0){
             // 他仓不足的部分：直发不扣任何库存（仅留痕，便于追溯）
             writeStockLog({ productId: it.productId, productName: _pName, type:'outbound_other', delta:-left, beforeQty:hisQty, afterQty:hisQty, warehouse: wh, relId: order.id, operator:(currentUser&&currentUser.name)||'', remark:'他仓不足('+hisQty+')，余 '+left+' 件直发不扣库存 · '+(order.customerName||order.id)+_obRmk });
+            _obNoDeduct.push((_pName || it.productId) + '×' + left + '（' + wh + '仓库存不足' + hisQty + '，余量直发）');
           }
         } else {
           // 他仓无此货 → 整行直发不扣任何库存（仅留痕）
           writeStockLog({ productId: it.productId, productName: _pName, type:'outbound_other', delta:-remain, beforeQty:0, afterQty:0, warehouse: wh, relId: order.id, operator:(currentUser&&currentUser.name)||'', remark:'他仓无此货('+wh+')，直发不扣库存 · '+(order.customerName||order.id)+_obRmk });
+          // v2026120101：区分「商品未同步 / 他仓库存数据未同步 / 库存真为0」，列明细给管理员警告。
+          // 11-25/11-30 实测：列探测网络抖动导致本地商品行缺 warehouseStock 字段，云端明明有 8 台
+          // 却误判「他仓无此货」静默留痕不扣，账实差 2 台。此处必须让操作者当场看见。
+          _obNoDeduct.push((_pName || it.productId) + '×' + remain + '（' + wh + '仓' + (!p ? '：商品未同步' : (p.warehouseStock === undefined ? '：他仓库存数据未同步，请强刷/手动同步后再操作' : '：库存为0')) + '）');
         }
       }catch(e){ console.warn('他仓出库异常', e); }
     }
   }
   if(anyFail) showToast('部分商品出库失败（默认仓库存不足）：'+failMsg, 'error', 4500);
   else if(negStock) showToast('⚠️ 默认仓库存不足，已按实际扣减（出现负库存）。盘点补齐后可到「系统设置」切回严格模式', 'warning', 5500);
+  if(_obNoDeduct.length){
+    showToast('⚠️ 他仓出库未扣库存 ' + _obNoDeduct.length + ' 项：' + _obNoDeduct.join('；') + '。若该仓实际有货，请先同步/强刷让库存数据到位再出库', 'warning', 7000);
+    console.warn('[outbound] 他仓出库未扣库存明细:', _obNoDeduct);
+  }
   return { ok:!anyFail };
 }
 
