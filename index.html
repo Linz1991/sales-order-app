@@ -1803,7 +1803,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026120201</div>
+          <div class="brand-sub">v2026120701</div>
         </div>
       </div>
     </div>
@@ -6093,6 +6093,9 @@ function _refreshProfileInBackground(username, fallback){
     if(!p) return;
     var pw; var safe = {};
     for(var k in p){ if(k === 'password') continue; safe[k] = p[k]; }
+    // v2026120701：防串号——云端补齐的资料必须属于本次登录账号，否则丢弃。
+    // 原逻辑用 auth.getUser() 兜底时可能拿到上次残留会话（如 ceshi2）的资料，直接覆盖 currentUser 导致账号串掉。
+    if(safe.username && username && safe.username !== username) return;
     if(safe.id === fallback.id && safe.role === fallback.role && safe.name === fallback.name) return;
     currentUser = safe;
     try{ sessionStorage.setItem('soms_current_user', JSON.stringify(safe)); }catch(e){}
@@ -6323,6 +6326,10 @@ async function handleLogin(){
     }
     // —— 校验通过：进入系统（并刷新本机离线凭据） ——
     _ld('结论：校验通过，正在进入系统…', 'ok');
+    // v2026120701：防串号——本地校验登录（云端认证未通过）时，先清掉上次残留的云端认证会话。
+    // 否则页面重载时启动逻辑会优先读那个旧会话（如 ceshi2），把当前登录的 maomao 顶掉。
+    // 异步 fire-and-forget，不阻塞进入系统；清除失败也不影响本地登录态。
+    if(window._sbpbClient){ try{ window._sbpbClient.auth.signOut().catch(function(){}); }catch(e){} }
     try{ _cachePwd(user, storedHash); }catch(e){}
     const {password, ...safe} = target;
     currentUser = safe;
@@ -22183,10 +22190,12 @@ async function renderSchedule(){
   var schDateStart = window._scheduleDateStart || '';
   var schDateEnd = window._scheduleDateEnd || '';
 
-  // 关键词检索（客户姓名/电话/商品）
+  // 关键词检索（订单号/客户姓名/电话/商品）——v2026120501 补订单号检索
   if(schKeyword){
+    var schKw = schKeyword.toLowerCase();
     orders = orders.filter(function(o){
-      return (o.customerName||'').indexOf(schKeyword) >= 0 ||
+      return (o.id||'').toLowerCase().indexOf(schKw) >= 0 ||
+        (o.customerName||'').indexOf(schKeyword) >= 0 ||
         (o.phone||'').indexOf(schKeyword) >= 0 ||
         (o.items||[]).some(function(it){ return (it.name||'').indexOf(schKeyword) >= 0; });
     });
@@ -22218,7 +22227,7 @@ async function renderSchedule(){
   html += '<span style="flex:0 0 100%;font-size:11px;color:var(--text-muted);line-height:1.5" title="列表按「上门日期」筛选；导出按「完成时间」归属月份（现场上门日与系统标记完成日可能不同，跨月时会算到下个月），未完成的单按上门日期兜底。">ⓘ 列表按上门日期；导出按完成时间归属（未完成的单按上门日期兜底）</span>';
   html += '</div>';
   // 检索栏
-  html += '<div class="admin-tab-bar"><div class="search-box"><span class="search-icon">🔍</span><input type="text" id="scheduleSearchInput" placeholder="搜索客户/电话/商品" value="'+escAttr(schKeyword)+'" oninput="window._scheduleFilter=this.value;if(!window._orderSearchComposing)_debouncedSearchRender(\'renderSchedule\',\'scheduleSearchInput\')" oncompositionstart="window._orderSearchComposing=true" oncompositionend="window._orderSearchComposing=false;window._scheduleFilter=this.value;_debouncedSearchRender(\'renderSchedule\',\'scheduleSearchInput\',0)"></div></div>';
+  html += '<div class="admin-tab-bar"><div class="search-box"><span class="search-icon">🔍</span><input type="text" id="scheduleSearchInput" placeholder="搜索订单号/客户/电话/商品" value="'+escAttr(schKeyword)+'" oninput="window._scheduleFilter=this.value;if(!window._orderSearchComposing)_debouncedSearchRender(\'renderSchedule\',\'scheduleSearchInput\')" oncompositionstart="window._orderSearchComposing=true" oncompositionend="window._orderSearchComposing=false;window._scheduleFilter=this.value;_debouncedSearchRender(\'renderSchedule\',\'scheduleSearchInput\',0)"></div></div>';
 
   if(viewMode === 'calendar'){
     var parts = currentMonth.split('-');
@@ -25061,8 +25070,12 @@ window.onload = async function(){
   }
 
   // 恢复正常登录流程
-  // 优先用 Supabase Auth 会话恢复登录（方案二）
-  if(window._sbpbClient){
+  // v2026120701：防串号——优先用本地登录态（用户明确登录的账号），Auth 会话仅作兜底。
+  // 原逻辑反过来：先读 Auth 会话并直接用它登录，残留的旧会话（如 ceshi2）会把本机的 maomao 顶掉。
+  const saved = sessionStorage.getItem('soms_current_user');
+  if(saved){
+    try{ currentUser = JSON.parse(saved); showApp(); if(typeof refreshAdminButtons === 'function'){ try{ refreshAdminButtons(); }catch(e){} } }catch(e){ return; }
+  }else if(window._sbpbClient){
     try{
       const { data: sess } = await window._sbpbClient.auth.getSession();
       if(sess && sess.session && sess.session.user){
@@ -25070,11 +25083,9 @@ window.onload = async function(){
         const uname = meta.username || '';
         if(uname){ await finishLoginViaAuth(uname); return; }
       }
-    }catch(e){ /* 客户端未就绪，走下方 sessionStorage 兜底 */ }
-  }
-  const saved = sessionStorage.getItem('soms_current_user');
-  if(saved){
-    try{ currentUser = JSON.parse(saved); showApp(); if(typeof refreshAdminButtons === 'function'){ try{ refreshAdminButtons(); }catch(e){} } }catch(e){}
+    }catch(e){ /* 客户端未就绪，走下方登录页 */ }
+    document.getElementById('loginPage').style.display = 'flex';
+    document.getElementById('appPage').style.display = 'none';
   }else{
     document.getElementById('loginPage').style.display = 'flex';
     document.getElementById('appPage').style.display = 'none';
