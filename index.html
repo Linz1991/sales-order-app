@@ -337,8 +337,12 @@ async function autoReconcileOrders(){
   try{
     let q = window._sbpbClient.from('orders').select('id, updated_at').eq('_deleted', false);
     if(!isAdmin && !isOperator) q = q.eq('sales_id', currentUser.id);
-    const { data, error } = await withTimeout(q.order('created_at', { ascending: true }), 15000, 'autoReconcile');
-    if(error || !Array.isArray(data)) return;
+    // v2026121001：补分页——orders 已破 1000，原单次 select 只拿最老 1000 条，
+    // 第 1001+ 单不进 cloudMap，对账安全网对最新单失效。统一走 DB._fetchPaged。
+    let data;
+    try{ data = await DB._fetchPaged(q.order('created_at', { ascending: true }), 'autoReconcile'); }
+    catch(e){ return; }
+    if(!Array.isArray(data)) return;
     const cloudMap = {};
     data.forEach(function(r){ if(r && r.id) cloudMap[r.id] = r.updated_at || ''; });
     const local = (DB.get('orders', []) || []).filter(function(o){
@@ -1438,6 +1442,8 @@ tbody tr:hover{background:#f0f5f4}
   font-size:13px;color:#92400e;line-height:1.7;
 }
 .detail-locked{color:var(--text-muted)}
+/* v2026121004：管理员备注标识（列表/详情共用） */
+.ord-adm-remark-badge{display:inline-block;margin-right:4px;padding:0 5px;border-radius:4px;background:#fff1e6;border:1px solid #f6c99a;color:#b45309;font-size:10px;line-height:16px;vertical-align:middle;white-space:nowrap}
 .detail-customer{margin-top:14px;padding:14px 16px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:12px}
 .detail-customer-title{font-size:14px;font-weight:600;color:#0f766e;margin-bottom:10px}
 /* 浅绿信息卡片（与订单客户信息同款）：订单信息 / 收款信息 复用 */
@@ -1803,7 +1809,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026120701</div>
+          <div class="brand-sub">v2026121007</div>
         </div>
       </div>
     </div>
@@ -3967,6 +3973,17 @@ const DB = {
       const prodCols = new Set(['id','name','price','cost','status','category','created_at','updated_at']);
       if(window._prodHasProfitCol === true) prodCols.add('profit_cost'); // v20261029 利润成本独立列（未加列时不传，否则整批 400）
       snakeData = snakeData.map(function(o){ const f={}; Object.keys(o).forEach(function(k){ if(prodCols.has(k)) f[k]=o[k]; }); return f; });
+      // v2026121001：利润成本仅「明确正数」才推云，与单条路径 _productRowToSnake(L17428) 同口径。
+      // 原逻辑直接透传 o[k]，本地 profitCost=0 时会把云端已算好的利润成本清零并自我复制扩散
+      // （10-30 实测 805/809 个商品被清零，单条路径修了、脏行这条漏了）。
+      if(window._prodHasProfitCol === true){
+        snakeData.forEach(function(o){
+          if(!Object.prototype.hasOwnProperty.call(o, 'profit_cost')) return;
+          const _pc = Number(o.profit_cost);
+          if(isNaN(_pc) || _pc <= 0) delete o.profit_cost;   // 不传该列 = 保留云端原值
+          else o.profit_cost = _pc;
+        });
+      }
       // 确保 updated_at 非空（北京时间 YYYY-MM-DD HH:MM:SS，与云端 timestamp 列一致），新建/未带时补 nowStr
       snakeData.forEach(function(o){ if(o.updated_at == null || o.updated_at === ''){ o.updated_at = (typeof window.nowStr === 'function' ? window.nowStr().slice(0,19) : ''); } });
     }
@@ -7875,14 +7892,8 @@ async function renderOrders(){
     // 先按关键词+日期过滤（类型筛选前），用于计算各类型角标总数
     let baseBeforeType = statusOrders;
     if(keyword){
-      const kw = keyword.toLowerCase();
-      baseBeforeType = baseBeforeType.filter(o =>
-        o.id.toLowerCase().includes(kw) ||
-        (o.customerName||'').toLowerCase().includes(kw) ||
-        (o.contact||'').toLowerCase().includes(kw) ||
-        (o.phone||'').toLowerCase().includes(kw) ||
-        (o.items||[]).some(it => (it.name||'').toLowerCase().includes(kw))
-      );
+      // v2026121006：统一走 _orderMatchKeyword（含备注/管理员备注内容）
+      baseBeforeType = baseBeforeType.filter(o => _orderMatchKeyword(o, keyword));
     }
     { const _s = window._expStart, _e = window._expEnd;
       if(_s||_e) baseBeforeType = baseBeforeType.filter(o => { const d = bjDateKey(o.createdAt); return d && (!_s || d >= _s) && (!_e || d <= _e); });
@@ -8009,7 +8020,7 @@ async function renderOrders(){
               ${o.salesName ? `<div class="card-row"><span class="card-label">销售</span><span style="text-align:right">${escapeHtml(o.salesName)}</span></div>` : ''}
               <div class="card-row"><span class="card-label">状态</span>${statusTag(o.status)}${paymentSettledTag(o)}</div>
               <div class="card-row"><span class="card-label">金额</span><b style="color:var(--text)">${money(o.total)}</b></div>
-              ${o.remark ? `<div class="card-row"><span class="card-label">备注</span><span style="text-align:right">${escapeHtml(o.remark)}</span></div>` : ''}
+              ${(o.remark || getOrderAdminRemark(o)) ? `<div class="card-row"><span class="card-label">备注</span><span style="text-align:right">${escapeHtml(o.remark||'')}${getOrderAdminRemark(o)?`<div style="margin-top:2px;color:#c2410c"><span class="ord-adm-remark-badge">管理员备注</span>${escapeHtml(getOrderAdminRemark(o))}</div>`:''}</span></div>` : ''}
               <div class="card-time" style="font-size:12px;color:var(--text-muted);margin:6px 0">发货日期：${o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>'}</div>
               <div class="card-footer" style="justify-content:center;gap:8px">
                 <button class="btn btn-primary btn-sm" onclick="event.stopPropagation();viewOrder('${o.id}', true)">查看</button>
@@ -8053,7 +8064,7 @@ async function renderOrders(){
             html += `</tr>`;
           });
           html += `</tbody></table></td>`;
-          html += `<td style="font-size:12px;text-align:center">${escapeHtml(o.remark)||'-'}</td>`;
+          html += `<td style="font-size:12px;text-align:left">${orderRemarkCellHtml(o,{maxWidth:190})}</td>`;
           html += `<td style="text-align:center"><button class="btn btn-primary btn-sm" onclick="viewOrder('${o.id}', true)">查看</button></td></tr>`;
         });
       } else {
@@ -8061,8 +8072,8 @@ async function renderOrders(){
       }
       html += `</tbody></table></div>`;
     } else if(activeTab === 'confirmed'){
-      // 已下单Tab：展开商品 + 损耗显示
-      html += `<div class="table-wrap"><table><thead><tr><th>客户</th><th>商品明细</th><th>操作</th></tr></thead><tbody id="adminConfirmedTbody">`;
+      // 已下单Tab：展开商品 + 损耗显示（v2026121004：补「订单备注」列，含管理员备注标识）
+      html += `<div class="table-wrap"><table><thead><tr><th>客户</th><th>商品明细</th><th style="width:200px;text-align:center">订单备注</th><th>操作</th></tr></thead><tbody id="adminConfirmedTbody">`;
       if(filtered.length){
         filtered.forEach(o => {
           html += `<tr>`;
@@ -8087,16 +8098,17 @@ async function renderOrders(){
             html += `</tr>`;
           });
           html += `</tbody></table></td>`;
+          html += `<td style="vertical-align:top;font-size:12px;text-align:left">${orderRemarkCellHtml(o,{maxWidth:190})}</td>`;
           html += `<td style="text-align:center"><button class="btn btn-primary btn-sm" onclick="viewOrder('${o.id}', true)">查看</button></td></tr>`;
         });
       } else {
-        html += `<tr><td colspan="3" class="table-empty">暂无已下单订单</td></tr>`;
+        html += `<tr><td colspan="4" class="table-empty">暂无已下单订单</td></tr>`;
       }
       html += `</tbody></table></div>`;
     } else if(activeTab === 'feedback'){
       // 待反馈Tab（v2026103006）：此前走「简单列表」看不到商品，需在列表处直接核对商品/运单。
       // 全部只读：此时出库已完成，发货仓不可再改（改仓需在出库/完成前完成）。
-      html += `<div class="table-wrap"><table><thead><tr><th>客户</th><th>商品明细</th><th>操作</th></tr></thead><tbody id="adminFeedbackTbody">`;
+      html += `<div class="table-wrap"><table><thead><tr><th>客户</th><th>商品明细</th><th style="width:190px">订单备注</th><th>操作</th></tr></thead><tbody id="adminFeedbackTbody">`;
       if(filtered.length){
         filtered.forEach(o => {
           html += `<tr>`;
@@ -8118,16 +8130,17 @@ async function renderOrders(){
             html += `</tr>`;
           });
           html += `</tbody></table></td>`;
+          html += `<td style="vertical-align:top;font-size:12px;text-align:left">${orderRemarkCellHtml(o,{maxWidth:180})}</td>`;
           html += `<td style="text-align:center"><button class="btn btn-primary btn-sm" onclick="viewOrder('${o.id}', true)">查看</button>${o.status === 'feedback' ? ` <button class="btn btn-warning btn-sm" style="margin-left:4px" onclick="markOrderFeedbackDone('${o.id}')">确认已反馈</button>` : ''}</td></tr>`;
         });
       } else {
-        html += `<tr><td colspan="3" class="table-empty">暂无待反馈订单</td></tr>`;
+        html += `<tr><td colspan="4" class="table-empty">暂无待反馈订单</td></tr>`;
       }
       html += `</tbody></table></div>`;
     } else {
       // 全部/已完成：简单列表（含类型与状态列）
-      const colCount = 6;
-      html += `<div class="table-wrap"><table><thead><tr><th>客户</th><th>金额</th><th>类型</th><th>状态</th><th>发货日期</th><th>操作</th></tr></thead><tbody id="adminSimpleTbody">`;
+      const colCount = 7;
+      html += `<div class="table-wrap"><table><thead><tr><th>客户</th><th>金额</th><th>类型</th><th>状态</th><th style="width:180px">订单备注</th><th>发货日期</th><th>操作</th></tr></thead><tbody id="adminSimpleTbody">`;
       if(filtered.length){
         filtered.forEach(o => {
           html += `<tr>`;
@@ -8135,6 +8148,7 @@ async function renderOrders(){
           html += `<td style="font-weight:600">${money(o.total)}</td>`;
           html += `<td>${orderTypeTag(o.type)}</td>`;
           html += `<td>${statusTag(o.status)}${paymentSettledTag(o)}</td>`;
+          html += `<td style="font-size:12px;vertical-align:top;text-align:left">${orderRemarkCellHtml(o,{maxWidth:170})}</td>`;
           html += `<td>${o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>'}</td>`;
           html += `<td style="text-align:center"><button class="btn btn-primary btn-sm" onclick="viewOrder('${o.id}', true)">查看</button>${o.status === 'feedback' ? ` <button class="btn btn-warning btn-sm" style="margin-left:4px" onclick="markOrderFeedbackDone('${o.id}')">确认已反馈</button>` : ''}</td>`;
           html += `</tr>`;
@@ -8176,14 +8190,8 @@ async function renderOrders(){
   // 关键词 + 日期 过滤，作为类型角标与列表的共同基础集（与 admin 一致）
   let baseBeforeType = orders;
   if(keyword){
-    const kw = keyword.toLowerCase();
-    baseBeforeType = baseBeforeType.filter(o =>
-      o.id.toLowerCase().includes(kw) ||
-      (o.customerName||'').toLowerCase().includes(kw) ||
-      (o.contact||'').toLowerCase().includes(kw) ||
-      (o.phone||'').includes(kw) ||
-      (o.items||[]).some(it => (it.name||'').toLowerCase().includes(kw))
-    );
+    // v2026121006：统一走 _orderMatchKeyword（含备注/管理员备注内容）
+    baseBeforeType = baseBeforeType.filter(o => _orderMatchKeyword(o, keyword));
   }
   const salesDateStart = window._salesDateStart || '';
   const salesDateEnd = window._salesDateEnd || '';
@@ -8238,14 +8246,8 @@ async function renderOrders(){
           // 计数必须与列表过滤完全一致：纳入日期范围、关键词、类型等所有当前筛选条件
           let base = orders;
           if(keyword){
-            const kw = keyword.toLowerCase();
-            base = base.filter(o =>
-              o.id.toLowerCase().includes(kw) ||
-              (o.customerName||'').toLowerCase().includes(kw) ||
-              (o.contact||'').toLowerCase().includes(kw) ||
-              (o.phone||'').includes(kw) ||
-              (o.items||[]).some(it => (it.name||'').toLowerCase().includes(kw))
-            );
+            // v2026121006：Tab 角标计数必须与列表过滤同口径，统一走 _orderMatchKeyword
+            base = base.filter(o => _orderMatchKeyword(o, keyword));
           }
           if(t.key){
             const g = salesStatusGroup(t.key);
@@ -8291,7 +8293,7 @@ async function renderOrders(){
             <div class="card-row"><span class="card-label">类型</span>${orderTypeTag(o.type)}</div>
             <div class="card-row"><span class="card-label">金额</span><b style="color:var(--text)">${money(o.total)}</b></div>
             <div class="card-row"><span class="card-label">电话</span><span style="color:var(--text)">${escapeHtml(o.phone)||'未填写'}</span></div>
-            <div class="card-logistics"><span style="color:var(--text-muted)">备注：</span>${escapeHtml(o.remark)||'无'}</div>
+            <div class="card-logistics"><span style="color:var(--text-muted)">备注：</span>${escapeHtml(o.remark)||'无'}${getOrderAdminRemark(o)?`<div style="margin-top:2px"><span class="ord-adm-remark-badge">管理员备注</span>${escapeHtml(getOrderAdminRemark(o))}</div>`:''}</div>
     <div class="card-time" style="font-size:12px;color:var(--text-muted);margin-bottom:6px">发货日期：${o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>'}</div>
     <div class="card-footer" style="display:flex;flex-direction:column;gap:6px;justify-content:center;align-items:center">
       <div style="display:flex;gap:4px;justify-content:center">
@@ -8314,7 +8316,7 @@ async function renderOrders(){
     if(status === 'confirmed' || status === 'feedback'){
       // 销售端「已下单/待反馈」：展开商品明细（客户 | 商品名称 | 数量 | 售价 | 操作），普通/留仓/上门统一
       // v2026110614：同「待下单」——两行分组表头改单行，子列头内嵌子表 thead（对齐根修）
-      html += '<div class="table-wrap"><table class="sales-order-list"><thead><tr><th>客户</th><th colspan="3">商品明细</th><th style="width:210px;text-align:center">操作</th></tr></thead><tbody>';
+      html += '<div class="table-wrap"><table class="sales-order-list"><thead><tr><th>客户</th><th colspan="3">商品明细</th><th style="width:190px;text-align:center">订单备注</th><th style="width:210px;text-align:center">操作</th></tr></thead><tbody>';
       if(filtered.length){
         filtered.forEach(function(o){
           html += '<tr>';
@@ -8325,6 +8327,7 @@ async function renderOrders(){
             html += '<tr><td style="'+(missingTracking?'border-left:3px solid #8b5cf6;padding-left:7px;color:#6d28d9;font-weight:600;':'')+'">'+escapeHtml(it.name||'-')+'</td><td style="text-align:center">'+it.qty+'</td><td style="text-align:right">'+money(it.price)+'</td></tr>';
           });
           html += '</tbody></table></td>';
+          html += '<td style="vertical-align:top;font-size:12px;text-align:left">'+orderRemarkCellHtml(o,{maxWidth:180})+'</td>';
           let _opCell = '<td style="text-align:center;vertical-align:top">';
           if(o.status === 'feedback' && currentUser.role !== 'operator'){
             _opCell += '<div style="display:flex;gap:6px;justify-content:center;flex-wrap:wrap">';
@@ -8338,7 +8341,7 @@ async function renderOrders(){
           html += _opCell;
         });
       } else {
-        html += '<tr><td colspan="5"><div class="sales-empty"><div class="empty-icon">📦</div><div class="empty-text">'+(keyword||status||salesDateStart||salesDateEnd ? '暂无符合条件的订单' : '还没有订单')+'</div>'+(keyword||status||salesDateStart||salesDateEnd || currentUser.role === 'operator' ? '' : '<button class="btn btn-primary" onclick="navigate(\'order-new\')">➕ 去新建订单</button>')+'</div></td></tr>';
+        html += '<tr><td colspan="6"><div class="sales-empty"><div class="empty-icon">📦</div><div class="empty-text">'+(keyword||status||salesDateStart||salesDateEnd ? '暂无符合条件的订单' : '还没有订单')+'</div>'+(keyword||status||salesDateStart||salesDateEnd || currentUser.role === 'operator' ? '' : '<button class="btn btn-primary" onclick="navigate(\'order-new\')">➕ 去新建订单</button>')+'</div></td></tr>';
       }
       html += '</tbody></table></div>';
     } else if(status === 'pending'){
@@ -8367,8 +8370,7 @@ async function renderOrders(){
             html += '<tr><td>'+escapeHtml(it.name||'-')+'</td><td style="text-align:center">'+it.qty+'</td><td style="text-align:right">'+money(it.price)+'</td><td style="font-weight:600;white-space:nowrap">'+_stockCellHtml(o, it, salesProducts, salesProductMap)+'</td></tr>';
           });
           html += '</tbody></table></td>';
-          const remark = o.remark ? '<span title="'+escAttr(o.remark)+'" style="display:inline-block;max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle">'+escapeHtml(o.remark)+'</span>' : '<span style="color:var(--text-muted)">-</span>';
-          html += '<td style="vertical-align:top;font-size:12px;text-align:center">'+remark+'</td>';
+          html += '<td style="vertical-align:top;font-size:12px;text-align:left">'+orderRemarkCellHtml(o,{maxWidth:180})+'</td>';
           html += '<td style="text-align:center;vertical-align:top">'+opBtn+'</td></tr>';
         });
       } else {
@@ -8397,7 +8399,7 @@ async function renderOrders(){
               const opBtn = (o.status === 'pending' && canEdit && !hasOrderedItem)
                 ? `<button class="btn btn-primary btn-sm" onclick="editOrder('${o.id}')">编辑</button>`
                 : `<button class="btn btn-primary btn-sm" onclick="viewOrder('${o.id}')">查看</button>`;
-              const remark = o.remark ? `<span title="${escAttr(o.remark)}" style="display:inline-block;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle">${escapeHtml(o.remark)}</span>` : '<span style="color:var(--text-muted)">-</span>';
+              const remark = orderRemarkCellHtml(o,{maxWidth:220});
               const missingTracking = ['confirmed','shipped'].includes(o.status) && o.type !== 'door' && !o.noTracking && (o.items||[]).some(it => !it.trackingNo);
               return `
               <tr style="${missingTracking?'background:#f5f3ff;':''}">
@@ -8462,6 +8464,202 @@ function loadMoreSalesOrders(){
   renderOrders();
 }
 
+/* ================= v2026121004 订单备注体系（销售备注 + 管理员备注） =================
+   需求：
+     ① 销售提交订单时可写备注；待下单阶段销售可改；转为已下单后销售只读、不能改。
+     ② 管理员任何时候都能查看/编辑销售备注，并可单独填写「管理员备注」，销售端可见且带标识。
+     ③ 普通 / 留仓订单统一按此模式；已下单列表（管理员端 + 销售端）都要显示备注列。
+   同步（严格遵守「不新增数据库列」）：
+     管理员备注随 items[0]._orderRemarkMeta 走 items JSONB 上云，与 _delSync / _afterMeta /
+     _syncEditAt 同一机制。云端 orders 表无需 ALTER TABLE，多端天然一致。
+*/
+function _ordRemarkMeta(o){
+  if(!o || !Array.isArray(o.items)) return null;
+  for(let i=0;i<o.items.length;i++){
+    const it = o.items[i];
+    if(it && it._orderRemarkMeta && typeof it._orderRemarkMeta === 'object') return it._orderRemarkMeta;
+  }
+  return null;
+}
+// v2026121005：管理员备注挂在 items[0] 上，若该行被删（编辑订单取消勾选商品 / 点删除），
+// 备注会随数组项一起消失。删除前先取 meta、删除后写回剩余首行。
+function _relocateOrderRemarkMeta(order, meta){
+  if(!order || !Array.isArray(order.items) || !order.items.length) return;
+  const m = meta || _ordRemarkMeta(order);
+  if(!m) return;
+  if(!order.items[0]) return;
+  if(!order.items[0]._orderRemarkMeta) order.items[0]._orderRemarkMeta = m;
+  // 清掉其它行上的重复副本，保证只有一处真相源（读取侧本身是遍历，多副本也不会错，只是脏）
+  for(let i=1;i<order.items.length;i++){
+    const it = order.items[i];
+    if(it && it._orderRemarkMeta === m){
+      try{ delete it._orderRemarkMeta; }catch(e){ it._orderRemarkMeta = undefined; }
+    }
+  }
+}
+function getOrderAdminRemark(o){
+  if(!o) return '';
+  if(o.adminRemark != null && (''+o.adminRemark) !== '') return ''+o.adminRemark;
+  const m = _ordRemarkMeta(o);
+  return (m && m.adminRemark != null) ? (''+m.adminRemark) : '';
+}
+// v2026121006：备注长度上限（超长备注会撑高列表行、也让订单 items JSONB 无谓膨胀）
+var ORDER_REMARK_MAX_LEN = 500;
+function _clampRemark(v){
+  var s = (v == null ? '' : ('' + v)).trim();
+  return s.length > ORDER_REMARK_MAX_LEN ? s.slice(0, ORDER_REMARK_MAX_LEN) : s;
+}
+// v2026121006：订单关键词匹配（含销售备注 / 管理员备注）。
+// 三处消费方（管理员列表过滤、销售列表过滤、销售 Tab 角标计数）共用一份，避免搜索口径漂移。
+function _orderMatchKeyword(o, kw){
+  if(!o) return false;
+  var k = (kw == null ? '' : ('' + kw)).toLowerCase();
+  if(!k) return true;
+  if((o.id || '').toLowerCase().includes(k)) return true;
+  if((o.customerName || '').toLowerCase().includes(k)) return true;
+  if((o.contact || '').toLowerCase().includes(k)) return true;
+  if(('' + (o.phone || '')).toLowerCase().includes(k)) return true;
+  if((o.remark || '').toLowerCase().includes(k)) return true;
+  var am = '';
+  try{ am = getOrderAdminRemark(o) || ''; }catch(e){ am = ''; }
+  if(am.toLowerCase().includes(k)) return true;
+  if((o.items || []).some(function(it){ return it && (it.name || '').toLowerCase().includes(k); })) return true;
+  return false;
+}
+function _writeOrderAdminRemark(o, val){
+  if(!o) return;
+  const v = (val == null ? '' : (''+val)).trim();
+  o.adminRemark = v;
+  if(Array.isArray(o.items) && o.items.length){
+    o.items[0] = o.items[0] || {};
+    const meta = Object.assign({}, o.items[0]._orderRemarkMeta || {});
+    meta.adminRemark = v;
+    meta.at = nowStr();
+    meta.by = (typeof currentUser !== 'undefined' && currentUser) ? (currentUser.name || currentUser.id || '') : '';
+    o.items[0]._orderRemarkMeta = meta;
+  }
+}
+// 销售备注可编辑判定：管理员恒可编辑；销售仅「本人的待下单订单」且未被他人锁定时可编辑
+function canEditSalesRemark(order, isAdmin){
+  if(!order || typeof currentUser === 'undefined' || !currentUser) return false;
+  if(isAdmin) return true;
+  if(currentUser.role !== 'sales') return false;          // 下单操作员不参与备注编辑
+  if(order.salesId !== currentUser.id) return false;
+  if(order.status !== 'pending') return false;            // 已下单后销售只能看
+  if(typeof isOrderLockedByOther === 'function' && isOrderLockedByOther(order)) return false;
+  return true;
+}
+// 列表里的备注单元格：销售备注一行 + 管理员备注（带橙色「管理员备注」标识）一行
+function orderRemarkCellHtml(o, opts){
+  opts = opts || {};
+  const sales = (o && o.remark) ? (''+o.remark).trim() : '';
+  const adm = getOrderAdminRemark(o);
+  if(!sales && !adm) return '<span style="color:var(--text-muted)">-</span>';
+  const maxW = opts.maxWidth || 200;
+  // v2026121005：单行 ellipsis 在 190px 窄列里只能看到 6~7 个字，备注基本等于看不到；
+  // 改为最多 2 行截断（完整内容仍在 title 悬浮提示里），信息量更实用。
+  const _clamp = 'max-width:'+maxW+'px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;line-height:1.45;text-align:left';
+  let h = '';
+  if(sales){
+    h += '<div title="'+escAttr(sales)+'" style="'+_clamp+'">'+escapeHtml(sales)+'</div>';
+  }
+  if(adm){
+    h += '<div title="'+escAttr(adm)+'" style="margin-top:3px;'+_clamp+'"><span class="ord-adm-remark-badge">管理员备注</span><span style="color:#c2410c">'+escapeHtml(adm)+'</span></div>';
+  }
+  return h;
+}
+// 订单详情里的备注区（销售备注 + 管理员备注），编辑态/上门订单不渲染（上门沿用原有布局）
+function _orderRemarkPanelHtml(order, isAdmin){
+  const salesRemark = order.remark ? (''+order.remark) : '';
+  const adminRemark = getOrderAdminRemark(order);
+  const canSales = canEditSalesRemark(order, isAdmin);
+  const canAdmin = !!isAdmin;
+  const statusHint = (order.status === 'pending')
+    ? (canSales ? '待下单阶段可修改' : (isAdmin ? '待下单' : '管理员正在操作该订单，暂不可修改'))
+    : '订单已下单，销售不可修改（仅可查看）';
+  let h = '<div class="detail-section card" id="orderRemarkCard">';
+  h += '<h4 style="margin-bottom:10px">📝 订单备注</h4>';
+  h += '<div style="margin-bottom:12px">';
+  h += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span style="font-size:13px;font-weight:600">销售备注</span><span style="font-size:11px;color:var(--text-muted)">'+escapeHtml(statusHint)+'</span></div>';
+  if(canSales){
+    h += '<textarea class="form-control" id="orderSalesRemarkInput" maxlength="'+ORDER_REMARK_MAX_LEN+'" style="min-height:56px" placeholder="填写订单备注（如包装、送货时间要求等）">'+escapeHtml(salesRemark)+'</textarea>';
+    h += '<div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px"><button class="btn btn-primary btn-sm" onclick="saveOrderRemarkField(\''+order.id+'\',\'sales\')">保存销售备注</button><span style="font-size:11px;color:var(--text-muted)">最多 '+ORDER_REMARK_MAX_LEN+' 字</span></div>';
+  } else {
+    h += salesRemark
+      ? '<div style="font-size:13px;white-space:pre-wrap;color:var(--text);background:#fafafa;border:1px solid var(--border);border-radius:8px;padding:8px 10px">'+escapeHtml(salesRemark)+'</div>'
+      : '<div style="font-size:13px;color:var(--text-muted)">无</div>';
+  }
+  h += '</div>';
+  h += '<div>';
+  h += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="ord-adm-remark-badge" style="font-size:11px;line-height:18px">管理员备注</span><span style="font-size:11px;color:var(--text-muted)">'+(canAdmin?'仅管理员可编辑，销售端可见':'仅管理员可编辑')+'</span></div>';
+  if(canAdmin){
+    h += '<textarea class="form-control" id="orderAdminRemarkInput" maxlength="'+ORDER_REMARK_MAX_LEN+'" style="min-height:56px" placeholder="管理员内部备注（销售端同样可见）">'+escapeHtml(adminRemark)+'</textarea>';
+    h += '<div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px"><button class="btn btn-primary btn-sm" onclick="saveOrderRemarkField(\''+order.id+'\',\'admin\')">保存管理员备注</button><span style="font-size:11px;color:var(--text-muted)">最多 '+ORDER_REMARK_MAX_LEN+' 字</span></div>';
+  } else {
+    h += adminRemark
+      ? '<div style="font-size:13px;white-space:pre-wrap;color:#92400e;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:8px 10px">'+escapeHtml(adminRemark)+'</div>'
+      : '<div style="font-size:13px;color:var(--text-muted)">无</div>';
+  }
+  h += '</div></div>';
+  return h;
+}
+// 保存备注（field: 'sales' | 'admin'）。权限与状态在这里二次兜底，不依赖界面按钮是否隐藏
+async function saveOrderRemarkField(orderId, field){
+  const orders = DB.get('orders');
+  const idx = orders.findIndex(o => o.id === orderId);
+  if(idx < 0) return false;
+  const o = orders[idx];
+  const isAdmin = !!(currentUser && currentUser.role === 'admin');
+  // v2026121005：写前快照，供审计留痕比对（只在真的改动了才记日志）
+  const _prevSales = (o.remark == null ? '' : ('' + o.remark)).trim();
+  const _prevAdmin = getOrderAdminRemark(o);
+  // v2026121006：超长备注统一截断（maxlength 只拦键盘输入，粘贴/脚本赋值仍可能超限）
+  var _truncated = false;
+  function _pick(el){
+    if(!el) return '';
+    var raw = el.value || '';
+    var cut = _clampRemark(raw);
+    if(cut.length !== raw.trim().length) _truncated = true;
+    return cut;
+  }
+  if(field === 'admin'){
+    if(!isAdmin){ showToast('仅管理员可编辑管理员备注','error'); return false; }
+    const el = document.getElementById('orderAdminRemarkInput');
+    _writeOrderAdminRemark(o, _pick(el));
+  } else {
+    if(!canEditSalesRemark(o, isAdmin)){
+      showToast(o.status === 'pending' ? '无权修改该订单备注' : '订单已下单，备注不可再修改','error');
+      return false;
+    }
+    const el = document.getElementById('orderSalesRemarkInput');
+    o.remark = el ? _pick(el) : (o.remark || '');
+    if(Array.isArray(o.items) && o.items[0]) o.items[0]._remarkAt = nowStr();
+  }
+  o.updatedAt = nowStr();
+  orders[idx] = o;
+  DB.set('orders', orders);
+  if(typeof _pinWriteLock === 'function') _pinWriteLock(orderId);
+  // v2026121005：审计留痕（管理员备注要展示给销售，必须能追溯谁在何时改的）
+  try{
+    const _after = (field === 'admin') ? getOrderAdminRemark(o) : (o.remark == null ? '' : ('' + o.remark)).trim();
+    const _before = (field === 'admin') ? _prevAdmin : _prevSales;
+    if(_before !== _after){
+      logAudit({
+        action: (field === 'admin' ? 'order_admin_remark' : 'order_sales_remark'),
+        targetType: 'order', targetId: orderId, targetLabel: (o.customerName || o.contact || orderId),
+        before: _before, after: _after
+      });
+    }
+  }catch(e){}
+  showToast(_truncated ? ('备注已保存（超出 '+ORDER_REMARK_MAX_LEN+' 字的部分已截断）') : '备注已保存','success',_truncated?3000:1500);
+  // 只推脏行（syncTable('orders') 默认 _pushDirtyRows，零全量拉取）；失败再走 debounce 兜底
+  try{ if(typeof syncOrdersNow === 'function') await syncOrdersNow(); }
+  catch(e){ if(typeof schedulePushToCloud === 'function') schedulePushToCloud(); }
+  // v2026121005：保存后不再整页重渲染——重渲染会重建 textarea、丢失滚动位置与光标焦点，
+  // 而备注改动不影响本页其它区块（返回列表时列表会自然重渲染刷新）。
+  return true;
+}
+
 function viewOrder(orderId, forceViewOnly){
   // v2026111105：进入详情前记录来源列表路由与滚动位置，便于返回时恢复到原位置
   try{ window._scrollSave = { y: (window.scrollY||0), route: currentRoute }; }catch(e){ window._scrollSave = null; }
@@ -8508,6 +8706,8 @@ function viewOrder(orderId, forceViewOnly){
                 ITEM_FIELDS.forEach(function(fk){
                   if(ci[fk] !== undefined && ci[fk] !== null && ci[fk] !== '') t[fk] = ci[fk];
                 });
+                // v2026121004：管理员备注藏在 items 元数据里，云端更新时补回（只补不删，本机已有则保留）
+                if(!t._orderRemarkMeta && ci && ci._orderRemarkMeta) t._orderRemarkMeta = ci._orderRemarkMeta;
               });
             }
             DB.set('orders', orders);
@@ -8535,6 +8735,15 @@ function deleteOrder(orderId){
     const totalRefund = orderCollected + orderPayRefund;
     if(totalRefund > 0){
       refundText = '（已撤回微信收款 ' + money(totalRefund) + '）';
+    }
+    // v2026121001：把该单收款快照存入 items[0]._deletedPayments（JSONB 随订单 upsert 上云），
+    // 供回收站恢复时原样写回——此前删除直接物理移除 payments、恢复只还原订单壳，导致
+    // 恢复单待收尾款虚增且卡在无法点完成。
+    const _paySnapshot = beforePayments.filter(p => p.orderId === orderId);
+    if(_paySnapshot.length){
+      orders[idx].items = orders[idx].items || [];
+      orders[idx].items[0] = orders[idx].items[0] || {};
+      orders[idx].items[0]._deletedPayments = _paySnapshot;
     }
     DB.set('payments', beforePayments.filter(p => p.orderId !== orderId));
 
@@ -8655,6 +8864,13 @@ function cleanupDeleteOne(orderId){
     if(idx < 0){ showToast('订单不存在', 'error'); return; }
     // 撤回该订单关联的微信收款记录
     const beforePayments = DB.get('payments') || [];
+    // v2026121001：存收款快照供恢复还原（与 deleteOrder 同口径）
+    const _paySnapshot = beforePayments.filter(p => p.orderId === orderId);
+    if(_paySnapshot.length){
+      orders[idx].items = orders[idx].items || [];
+      orders[idx].items[0] = orders[idx].items[0] || {};
+      orders[idx].items[0]._deletedPayments = _paySnapshot;
+    }
     DB.set('payments', beforePayments.filter(p => p.orderId !== orderId));
     // 软删除（与 deleteOrder 一致）：打 _deleted 标记 + 镜像 items._delSync + upsert 上云，
     // 所有设备经 merge 隐藏，并可在回收站恢复
@@ -8734,6 +8950,19 @@ function restoreOrder(orderId){
       orders[idx].items = orders[idx].items || [];
       orders[idx].items[0] = orders[idx].items[0] || {};
       orders[idx].items[0]._delSync = { d: false, at: nowR };
+      // v2026121001：还原删除时快照的收款记录——按 id 去重避免重复写入，
+      // 恢复后待收尾款/已收金额与删除前一致，不会再卡在「尾款未收齐无法完成」。
+      const _snap = orders[idx].items[0]._deletedPayments;
+      if(Array.isArray(_snap) && _snap.length){
+        const pays = DB.get('payments') || [];
+        const have = new Set(pays.map(p => p && p.id));
+        let added = false;
+        _snap.forEach(function(p){
+          if(p && p.id && !have.has(p.id)){ pays.push(p); have.add(p.id); added = true; }
+        });
+        if(added) DB.set('payments', pays);   // 脏行推送上云，跨端同步恢复收款
+        delete orders[idx].items[0]._deletedPayments;  // 清快照，防重复恢复重复写
+      }
       DB.set('orders', orders);
       // v2026111305 修复：恢复时必须把该单从本机「已删除名单」(soms__deletedOrderIds) 移除。
       // 此前 restoreOrder 只清了行上的 _deleted 标记，名单残留 → 利润报表/订单列表按
@@ -8961,7 +9190,7 @@ function renderOrderNew(defaultType){
 
       <div class="form-group" style="display:none">
         <label class="form-label">订单备注</label>
-        <textarea class="form-control" id="orderRemark" placeholder="可选"></textarea>
+        <textarea class="form-control" id="orderRemark" maxlength="500" placeholder="可选"></textarea>
       </div>
       <div style="display:flex;gap:10px;justify-content:flex-end;border-top:1px solid var(--border);padding-top:16px">
         <button class="btn btn-secondary" onclick="navigate('orders')">取消</button>
@@ -9695,15 +9924,24 @@ async function detectProductCalibColumn(){
     //   本机角标却卡死不消失（增量游标已越过校准时间点，这些行不会再被增量拉到）。
     //   探测确认有列后，立即强制全量重拉一次商品（带 need_calibration 列），让本机学到云端权威结论。
     if(window._prodHasCalibCol === true && typeof DB !== 'undefined' && typeof DB.loadProductsFromCloud === 'function' && !window._calibFullRefetchDone){
-      window._calibFullRefetchDone = true;
-      try{
-        DB.loadProductsFromCloud({ forceFull: true }).then(function(){
-          try{
-            if(typeof renderSidebar === 'function') renderSidebar();
-            if(typeof currentRoute !== 'undefined' && currentRoute === 'products' && typeof renderProducts === 'function') renderProducts();
-          }catch(e){}
-        }).catch(function(){});
-      }catch(e){}
+      // v2026121001：内存标志改版本化 localStorage 键（照搬 stock 那处模式）——
+      // 原 _calibFullRefetchDone 刷新即重置，导致每次刷新都 forceFull 全量重拉（~72KB/次）。
+      // 改为升级后首次拉一次、写键后该版本永不再拉。
+      var _calibRefetchKey = 'soms_calib_refetch_v2026121001';
+      var _calibNeedRefetch = true;
+      try{ _calibNeedRefetch = !localStorage.getItem(_calibRefetchKey); }catch(e){}
+      if(_calibNeedRefetch){
+        window._calibFullRefetchDone = true;
+        try{ localStorage.setItem(_calibRefetchKey, '1'); }catch(e){}
+        try{
+          DB.loadProductsFromCloud({ forceFull: true }).then(function(){
+            try{
+              if(typeof renderSidebar === 'function') renderSidebar();
+              if(typeof currentRoute !== 'undefined' && currentRoute === 'products' && typeof renderProducts === 'function') renderProducts();
+            }catch(e){}
+          }).catch(function(){});
+        }catch(e){}
+      }
     }
     return window._prodHasCalibCol;
   }catch(e){ window._calibProbeStarted = false; return null; } // 网络异常时允许后续重试
@@ -9816,12 +10054,19 @@ async function detectProductProfitColumn(opts){
     if(window._prodHasProfitCol === true && typeof DB !== 'undefined'){
       if(DB._PRODUCTS_COLS && DB._PRODUCTS_COLS.indexOf('profit_cost') < 0) DB._PRODUCTS_COLS = DB._PRODUCTS_COLS + ',profit_cost';
       if(!opts.skipRefetch && typeof DB.loadProductsFromCloud === 'function' && !window._profitFullRefetchDone){
-        window._profitFullRefetchDone = true;
-        try{
-          DB.loadProductsFromCloud({ forceFull: true }).then(function(){
-            try{ if(typeof renderProducts === 'function') renderProducts(); if(typeof renderStockLedger === 'function') renderStockLedger(); }catch(e){}
-          }).catch(function(){});
-        }catch(e){}
+        // v2026121001：同 calib——内存标志改版本化键，刷新不再重复全量重拉。
+        var _profitRefetchKey = 'soms_profit_refetch_v2026121001';
+        var _profitNeedRefetch = true;
+        try{ _profitNeedRefetch = !localStorage.getItem(_profitRefetchKey); }catch(e){}
+        if(_profitNeedRefetch){
+          window._profitFullRefetchDone = true;
+          try{ localStorage.setItem(_profitRefetchKey, '1'); }catch(e){}
+          try{
+            DB.loadProductsFromCloud({ forceFull: true }).then(function(){
+              try{ if(typeof renderProducts === 'function') renderProducts(); if(typeof renderStockLedger === 'function') renderStockLedger(); }catch(e){}
+            }).catch(function(){});
+          }catch(e){}
+        }
       }
     }
     if(typeof renderProducts === 'function') renderProducts();
@@ -10450,7 +10695,7 @@ function submitOrder(skipDupCheck){
     const ad = parseAddressText((region + ' ' + address).trim());
     province = ad.province; city = ad.city; district = ad.district;
   }
-  const remark = document.getElementById('orderRemark').value.trim();
+  const remark = _clampRemark(document.getElementById('orderRemark').value);
 
   if(!contact){ showToast('请填写收件人','error'); return; }
   if(!phone){ showToast('请填写手机号码','error'); return; }
@@ -11105,12 +11350,18 @@ function renderOrderDetail(){
         `}
         <div class="form-group">
           <label class="form-label">订单备注</label>
-          <textarea class="form-control" id="editOrderRemark" style="min-height:50px">${escapeHtml(order.remark)||''}</textarea>
+          <textarea class="form-control" id="editOrderRemark" maxlength="500" style="min-height:50px">${escapeHtml(order.remark)||''}</textarea>
         </div>
+        ${getOrderAdminRemark(order) ? `
+        <div class="form-group">
+          <label class="form-label"><span class="ord-adm-remark-badge">管理员备注</span><span style="font-size:11px;color:var(--text-muted);font-weight:normal;margin-left:4px">只读，由管理员填写</span></label>
+          <div style="font-size:13px;white-space:pre-wrap;color:#92400e;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:8px 10px">${escapeHtml(getOrderAdminRemark(order))}</div>
+        </div>` : ''}
       ` : `
         ${detailTopCardsHtml}
         ${(order.type==='warehouse'||order.type==='door') && canSaveDates && !isAdminOrderView ? `<div style="margin-top:12px"><button class="btn btn-primary btn-sm" onclick="saveOrderDates('${order.id}')">保存修改</button></div>` : ''}
-        ${order.remark ? `<div class="detail-note"><strong>备注：</strong>${escapeHtml(order.remark)}</div>` : ''}
+        ${/* v2026121004：普通/留仓改由下方独立「订单备注」区展示（含管理员备注），此处只保留上门订单的原样式 */''}
+        ${/* v2026121006：上门订单的备注改由下方独立「订单备注」区展示（含管理员备注），此处不再重复渲染 */''}
       `}
       ${Array.isArray(order.images) && order.images.length ? `
         <div style="margin-top:10px">
@@ -11317,11 +11568,18 @@ function renderOrderDetail(){
       ${(editMode && !isPending) ? `
         <div style="margin-top:12px">
           <label class="form-label">修改备注</label>
-          <textarea class="form-control" id="editRemark" style="min-height:50px">${escapeHtml(order.remark)||''}</textarea>
+          <textarea class="form-control" id="editRemark" maxlength="500" style="min-height:50px">${escapeHtml(order.remark)||''}</textarea>
         </div>
       ` : ''}
     </div>
   `}`;
+
+  // v2026121004：订单备注区（销售备注 + 管理员备注）。
+  // 编辑态已自带备注输入框（保存走 saveEditOrder），此处只在查看态渲染，避免同屏两个备注框。
+  // v2026121006：上门订单同样启用（原先只有普通/留仓），上门原 detail-note 备注行已移除避免重复。
+  if(!editMode){
+    html += _orderRemarkPanelHtml(order, isAdmin);
+  }
 
   // 物流信息（已下单/运输中/待反馈/已反馈/已完成均显示，仅管理员可编辑）
   const showLogistics = ['confirmed','shipped','feedback','feedback_done','completed'].includes(order.status);
@@ -11681,6 +11939,8 @@ function renderOrderEdit(){
 
   const custInfoText = formatOrderAddress(order);
   const isDoor = order.type === 'door';
+  // v2026121006：管理员编辑页的备注面板（本页仅管理员可进，两个框都可编辑）
+  const _remarkPanel = _orderRemarkPanelHtml(order, true);
 
   // 物流单号格式化：有效单号前加 #，空白不处理
   function fmtTracking(no){
@@ -11697,8 +11957,11 @@ function renderOrderEdit(){
         <button class="btn btn-secondary btn-sm" onclick="copyOrderInfo('${order.id}')">📋 一键收集订单信息</button>
       </div>
       <div style="padding:10px;background:#f9fafb;border-radius:6px;font-size:14px;line-height:1.8">${custInfoText}</div>
-      ${order.remark ? `<div style="margin-top:10px;padding:10px;background:#fef3c7;border-radius:6px;font-size:13px;color:#92400e"><strong>备注：</strong>${escapeHtml(order.remark)}</div>` : ''}
     </div>
+
+    <!-- v2026121006：管理员编辑页补「订单备注」区（销售备注 + 管理员备注），
+         原先这页只有只读备注、要改必须回详情页，编辑流程里断开 -->
+    ${_remarkPanel}
 
     <!-- 商品明细 + 物流单号（合并板块） -->
     <div class="detail-section card">
@@ -12363,6 +12626,30 @@ function confirmSetOrderCompleted(orderId){
 }
 
 // 上门订单「已下单」详情页：点「已完成」→ 二次确认 → 标记完成并跳转上门订单「已完成」列表
+// v2026121003：上门订单点完成时的库存兜底——只补扣「尚未联动过(_stockLinked)」的行，
+// 已勾「有」实时扣过的行不重复扣；严格模式库存不足则阻断完成（返回 false）。
+async function _doorCompleteStockFallback(order){
+  if(!order || order._stockDeducted) return true;
+  const need = (order.items||[]).map(function(it,i){ return {it:it,i:i}; })
+    .filter(function(x){ return x.it && x.it.productId && !x.it._stockLinked && (Number(x.it.qty)||0)>0; });
+  if(!need.length){ order._stockDeducted = true; return true; }
+  const _mode = (DB.get('stockMode') === 'strict' ? 'strict' : 'loose');
+  if(_mode !== 'loose'){
+    const _chk = _strictOutboundAllowed(order);
+    if(!_chk.ok){ showToast('⛔ 严格模式：'+escAttr(_chk.name)+' 库存不足（当前 '+_chk.have+'，需 '+_chk.need+'），已阻止完成，请先补足库存', 'error', 6000); return false; }
+  }
+  for(let k=0;k<need.length;k++){
+    try{
+      // 兜底语义：点完成即要扣减这些行（不管它是需订货还是空），强制按「有」走扣减分支。
+      // 若传原 stock='需订货' 会被 _doorSyncItemStock 判为「还库存」而跳过，漏扣。
+      const rr = await _doorSyncItemStock(order, need[k].i, '有');
+      if(!rr.ok) console.warn('上门完成兜底扣减失败', rr.err);
+    }catch(e){ console.warn('上门完成兜底扣减异常', e); }
+  }
+  order._stockDeducted = true;
+  return true;
+}
+
 function completeDoorOrderFromDetail(orderId){
   var _doorO = DB.get('orders').find(function(o){ return o.id === orderId; });
   if(_doorO && !canCompleteOrder(_doorO)) return; // v2026111102 尾款未收齐禁止完成
@@ -12373,19 +12660,10 @@ function completeDoorOrderFromDetail(orderId){
       orders[idx].status = 'completed';
       if(!orders[idx].completionDate) orders[idx].completionDate = todayStr();
       orders[idx].completedAt = nowStr();
-      // v2026111305：上门订单改「点完成才扣库存」——完成时点出库；严格模式库存不足则阻断完成，
-      // 避免订单已完成但库存账没动的断档。存量旧规则已扣过的单靠 _stockDeducted 不重复扣。
-      if(!orders[idx]._stockDeducted){
-        const _mode = (DB.get('stockMode') === 'strict' ? 'strict' : 'loose');
-        if(_mode !== 'loose'){
-          const _chk = _strictOutboundAllowed(orders[idx]);
-          if(!_chk.ok){ showToast('⛔ 严格模式：'+escAttr(_chk.name)+' 库存不足（当前 '+_chk.have+'，需 '+_chk.need+'），已阻止完成，请先补足库存', 'error', 6000); return; }
-        }
-        try{
-          const _dr = await deductStockForOrder(orders[idx]);
-          if(_dr.ok) orders[idx]._stockDeducted = true;
-        }catch(e){ console.warn('上门完成出库扣库存异常', e); }
-      }
+      // v2026121003：上门订单库存改由「备货状态」驱动——勾「有」时已实时扣过。
+      // 点完成只做兜底：对「需订货/空」且尚无 _stockLinked 的行，按其发货仓补扣一次（他仓规则）。
+      // 已完成的行不再整单扣库存，_stockDeducted 仅作旧数据兼容标记。
+      if(!(await _doorCompleteStockFallback(orders[idx]))) return;
       orders[idx].updatedAt = nowStr();
       DB.set('orders', orders);
       schedulePushToCloud();
@@ -12532,7 +12810,7 @@ function toggleEditSelect(pid, e){
     // 取消勾选 → 从订单移除
     _editSearchSelected.delete(pid);
     const itemIdx = orders[idx].items.findIndex(it => it.productId === pid);
-    if(itemIdx >= 0){ orders[idx].total -= (orders[idx].items[itemIdx].price * orders[idx].items[itemIdx].qty || 0); orders[idx].items.splice(itemIdx, 1); }
+    if(itemIdx >= 0){ const _rmMeta = _ordRemarkMeta(orders[idx]); orders[idx].total -= (orders[idx].items[itemIdx].price * orders[idx].items[itemIdx].qty || 0); orders[idx].items.splice(itemIdx, 1); _relocateOrderRemarkMeta(orders[idx], _rmMeta); }
   }else{
     // 勾选 → 立即加入订单
     _editSearchSelected.add(pid);
@@ -12644,7 +12922,9 @@ function removeEditItem(i){
   const idx = orders.findIndex(o => o.id === orderId);
   if(idx < 0) return;
   if(orders[idx].items.length <= 1){ showToast('至少保留一个商品','error'); return; }
+  const _rmMetaDel = _ordRemarkMeta(orders[idx]);
   orders[idx].items.splice(i, 1);
+  _relocateOrderRemarkMeta(orders[idx], _rmMetaDel);
   orders[idx].total = orders[idx].items.reduce((s,it)=>s+it.subtotal,0);
   // 全款订单：同步「全款金额」(fullPayment) = 最新订单总额
   if(orders[idx].fullPayment){ orders[idx].fullPayment = orders[idx].total; }
@@ -12782,10 +13062,10 @@ async function saveEditOrder(orderId){
   if(_remarkEls.length){
     let _newRemark = null;
     for(const _el of _remarkEls){
-      const _v = (_el.value || '').trim();
+      const _v = _clampRemark(_el.value);
       if(_v !== _remarkOld){ _newRemark = _v; break; }
     }
-    if(_newRemark === null) _newRemark = (_remarkEls[0].value || '').trim();
+    if(_newRemark === null) _newRemark = _clampRemark(_remarkEls[0].value);
     order.remark = _newRemark;
   }
   // 保存发货日期（留仓/上门订单）
@@ -13247,17 +13527,23 @@ async function updateOrderStatus(orderId, status){
     // 后续的已发货/待反馈/已完成状态同样放行，作为绕过 confirmed 路径的兜底，靠 _stockDeducted 防重复
     // v2026111305 例外：上门订单改为「点完成才扣库存」——仅 status='completed' 时出库，
     // 已下单阶段（含备货齐自动流转）不再扣；存量已扣过的上门单靠 _stockDeducted 不重复扣。
-    const _isOutbound = (status !== 'pending') && !(orders[idx].type === 'door' && status !== 'completed');
-    if(_isOutbound && !orders[idx]._stockDeducted){
-      const _mode = (DB.get('stockMode') === 'strict' ? 'strict' : 'loose');
-      if(_mode !== 'loose'){
-        const _chk = _strictOutboundAllowed(orders[idx]);
-        if(!_chk.ok){ showToast('⛔ 严格模式：'+escAttr(_chk.name)+' 库存不足（当前 '+_chk.have+'，需 '+_chk.need+'），已阻止发货', 'error', 6000); return; }
+    // v2026121003：上门订单完成时的库存由备货状态联动（勾有时已扣），此处仅兜底补扣未联动的行；
+    // 普通/留仓仍走原「非 pending 即整单出库」逻辑。
+    if(orders[idx].type === 'door' && status === 'completed'){
+      if(!(await _doorCompleteStockFallback(orders[idx]))) return;
+    }else{
+      const _isOutbound = (status !== 'pending') && orders[idx].type !== 'door';
+      if(_isOutbound && !orders[idx]._stockDeducted){
+        const _mode = (DB.get('stockMode') === 'strict' ? 'strict' : 'loose');
+        if(_mode !== 'loose'){
+          const _chk = _strictOutboundAllowed(orders[idx]);
+          if(!_chk.ok){ showToast('⛔ 严格模式：'+escAttr(_chk.name)+' 库存不足（当前 '+_chk.have+'，需 '+_chk.need+'），已阻止发货', 'error', 6000); return; }
+        }
+        try{
+          const _dr = await deductStockForOrder(orders[idx]);
+          if(_dr.ok) orders[idx]._stockDeducted = true;
+        }catch(e){ console.warn('出库扣库存异常', e); }
       }
-      try{
-        const _dr = await deductStockForOrder(orders[idx]);
-        if(_dr.ok) orders[idx]._stockDeducted = true;
-      }catch(e){ console.warn('出库扣库存异常', e); }
     }
     orders[idx].updatedAt = nowStr();
     _pinWriteLock(orderId); // 写入窗口锁：改状态即刻 pin，350ms 重拉/推送间隙不被云端旧状态闪回
@@ -13572,16 +13858,33 @@ function saveItemShipWarehouse(orderId, itemIndex, value){
   const od = orders[idx];
   const _prevWh = (String((od.items[itemIndex] || {}).shipWarehouse || '').trim() || '本仓');
   const _newWh = (value || '').trim() || '本仓';
-  // v2026103010 守卫：订单一旦出库（库存已实际扣减），「系统默认仓」的发货方式即锁定，不可再切换。
-  //   · 本仓→供应商：当初扣掉的默认仓库存不会自动退回 → 库存凭空少一批、台账无回滚记录；
-  //   · 供应商→本仓：等于事后补扣库存，同样脱离正常出库流程。
-  //   反向也拦：已出库的供应商行不允许切回「系统默认仓」（供应商⇄供应商 之间随时可换，不碰库存）。
-  //   UI 层已按此规则置灰/只读，这里是防绕过（直接调函数、旧页面缓存）的最后一道防线。
-  if(_shipWhChangeBlocked(od, _prevWh, _newWh)){
+  // v2026121003：上门订单勾「有」的行，改发货仓要按新仓实际重新扣减——
+  // 绕过下方「已出库锁仓」守卫（那是普通/留仓的规则，上门库存已改由备货状态驱动）。
+  // 顺序：先清掉旧仓扣减（按 link 记录还回），再写新仓值、按新仓扣，避免用旧仓重复扣。
+  // 联动以 Promise 链异步执行（函数保持同步以兼容调用方与现有守卫测试）。
+  const _doorDoRelink = od.type === 'door' && _prevWh !== _newWh && !!od.items[itemIndex]._stockLinked;
+  if(_doorDoRelink){
+    const _oldLink = od.items[itemIndex]._stockLinked;
+    delete od.items[itemIndex]._stockLinked;
+    _doorRestoreOne(od, od.items[itemIndex], _oldLink).then(function(rr){
+      if(!rr.ok){ showToast('改仓返还旧仓库存失败：' + (rr.err||'请检查库存'), 'error', 5000); return; }
+      const _o2 = (DB.get('orders')||[]).find(function(x){ return x && x.id === orderId; });
+      if(_o2 && _o2.items[itemIndex] && _o2.items[itemIndex].stock === '有'){
+        return _doorSyncItemStock(_o2, itemIndex, '有');
+      }
+    }).catch(function(e){ console.warn('上门改仓库存联动异常', e); });
+  }
+  // v2026103010 守卫（上门订单已由上面联动处理，跳过）：订单一旦出库，本仓发货方式锁定不可切换。
+  //   仅对普通/留仓生效——它们仍走「点已下单整单扣库存」，改仓会倒置账实。
+  if(od.type !== 'door' && _shipWhChangeBlocked(od, _prevWh, _newWh)){
     showToast('该订单已出库，「系统默认仓」的发货方式不能再变更（如需调整请先处理已生成的出库流水）；供应商之间可随时更换', 'error', 6000);
     return false;
   }
   od.items[itemIndex].shipWarehouse = _newWh;
+  // 改仓后若该行是「有」且本来没有旧扣减（无需先还），按新仓扣一次
+  if(od.type === 'door' && _prevWh !== _newWh && !_doorDoRelink && od.items[itemIndex].stock === '有'){
+    _doorSyncItemStock(od, itemIndex, '有').catch(function(e){ console.warn('上门改仓按新仓扣减异常', e); });
+  }
   od.updatedAt = nowStr();
   DB.set('orders', orders);
   _pinWriteLock(orderId);
@@ -13979,6 +14282,9 @@ function recalcAdminProfit(orderId){
     }
   });
   profit -= (orderAfterSaleLoss(o));
+  // v2026121001：补扣运费，与 calcOrderProfit(L13558) 及报表/导出口径一致。
+  // 原逻辑只扣售后损耗不扣运费 → 管理员在详情页改损耗后，实时利润比列表/报表/导出虚高一个运费额。
+  profit -= orderFreightTotal(o.id);
   const cell = document.getElementById('adminProfitCell');
   if(cell){
     cell.textContent = money(profit);
@@ -14060,7 +14366,95 @@ async function saveAdminOrder(orderId){
 }
 
 // 上门订单：标记商品货到店状态「有/无」（销售/管理员可直接编辑，无需进入完整编辑模式）
-function saveItemStock(orderId, itemIndex, value) {
+// ============ v2026121003：上门订单「备货状态 ↔ 库存」实时联动 ============
+// 规则（用户 12-10 拍板）：
+//   ① 勾「有」→ 立即按该行发货仓扣库存；② 退「需订货」→ 立即把扣过的还回去（不提示）；
+//   ③ 改发货仓 → 先还旧仓、再按新仓扣（按实际情况）；④ 点完成 → 只对尚未扣过的「需订货」行兜底扣。
+// 幂等：每行用 items[i]._stockLinked={wh,qty,at} 记录已扣的仓与量；流水 rel_id=订单号、remark 带
+// 「上门备货联动」标记，便于审计。本仓走 applyStockChange（真扣+流水），他仓有货扣他仓、不足直发留痕。
+function _doorWhOf(order, it){
+  return (it && it.shipWarehouse && String(it.shipWarehouse).trim()) || (order && order.shipWarehouse && String(order.shipWarehouse).trim()) || '本仓';
+}
+async function _doorDeductOne(order, it){
+  if(!order || !it || !it.productId) return { ok:false, err:'商品数据缺失' };
+  const qty = Number(it.qty) || 0;
+  if(qty <= 0) return { ok:true, skipped:true };
+  const wh = _doorWhOf(order, it);
+  const _rmk = '上门备货联动(勾有) · ' + (order.customerName || order.id);
+  if(wh === '本仓'){
+    return await applyStockChange({ productId:it.productId, delta:-qty, type:'outbound', warehouse:'本仓', relId:order.id, remark:_rmk });
+  }
+  // 他仓：有货扣他仓，不足/无货直发留痕（与订单出库 he 仓规则一致）
+  const p = (DB.get('products')||[]).find(x => x.id === it.productId);
+  const hisQty = p ? getWhStock(p, wh) : 0;
+  const deduct = Math.min(qty, hisQty);
+  if(deduct > 0){
+    const r = await applyStockChange({ productId:it.productId, delta:-deduct, type:'outbound', warehouse:wh, relId:order.id, remark:_rmk + ' · ' + wh + '仓' });
+    if(!r.ok) return r;
+  }
+  const left = qty - deduct;
+  if(left > 0){
+    writeStockLog({ productId:it.productId, productName:(p&&p.name)||'', type:'outbound_other', delta:-left,
+      beforeQty:hisQty, afterQty:hisQty, warehouse:wh, relId:order.id,
+      operator:(currentUser&&currentUser.name)||'', remark:_rmk + ' · ' + wh + '仓不足(' + hisQty + ')，余 ' + left + ' 直发' });
+  }
+  return { ok:true };
+}
+async function _doorRestoreOne(order, it, link){
+  if(!order || !it || !it.productId || !link) return { ok:true, skipped:true };
+  const qty = Number(link.qty) || 0;
+  if(qty <= 0) return { ok:true, skipped:true };
+  const wh = (link.wh && String(link.wh).trim()) || '本仓';
+  const _rmk = '上门备货联动(退需订货/改仓返还) · ' + (order.customerName || order.id);
+  if(wh === '本仓'){
+    return await applyStockChange({ productId:it.productId, delta:+qty, type:'outbound_reverse', warehouse:'本仓', relId:order.id, remark:_rmk });
+  }
+  // 他仓原扣：按当时扣的量冲销（outbound 部分返还、outbound_other 留痕冲销）
+  const rev = await applyStockChange({ productId:it.productId, delta:+qty, type:'outbound_reverse', warehouse:wh, relId:order.id, remark:_rmk + ' · ' + wh + '仓' });
+  return rev;
+}
+// 统一处理单品备货状态变化后的库存联动；status 为 '有'/'是' 则扣，否则还。
+async function _doorSyncItemStock(order, itemIndex, forceStock){
+  const orders = DB.get('orders')||[];
+  const o = orders.find(x => x && x.id === order.id);
+  const idx = o ? orders.indexOf(o) : -1;
+  if(idx < 0) return { ok:false, err:'订单不存在' };
+  const it = o.items[itemIndex];
+  if(!it) return { ok:false, err:'商品不存在' };
+  // 旧数据迁移兜底：上门单勾「有」但无 _stockLinked（旧规则点完成整单扣过）的行，
+  // 首次操作时按该行流水净出库量判断——已扣够则补写 link，避免勾「有」时重复扣一遍。
+  if(!it._stockLinked && o._stockDeducted && (it.stock === '有' || it.stock === '是')){
+    const _done = _outQtyAlreadyDone(o.id, it.productId);
+    if(_done >= (Number(it.qty)||0)){
+      it._stockLinked = { wh:_doorWhOf(o,it), qty:(Number(it.qty)||0), at:nowStr(), migrated:true };
+    }
+  }
+  const isHave = (forceStock != null) ? (forceStock === '有' || forceStock === '是') : (it.stock === '有' || it.stock === '是');
+  const link = it._stockLinked;
+  if(isHave){
+    if(link && link.qty === (Number(it.qty)||0) && (link.wh||'本仓') === _doorWhOf(o,it)) return { ok:true, skipped:true }; // 已按当前口径扣过
+    // 先还旧口径（改仓或改数量）
+    if(link){
+      const rr = await _doorRestoreOne(o, it, link);
+      if(!rr.ok) return rr;
+      delete it._stockLinked;
+    }
+    const r = await _doorDeductOne(o, it);
+    if(!r.ok) return r;
+    it._stockLinked = { wh:_doorWhOf(o,it), qty:(Number(it.qty)||0), at:nowStr() };
+    return { ok:true, changed:'deduct' };
+  }
+  // 退成「需订货」/空：把已扣的还回去
+  if(link){
+    const rr = await _doorRestoreOne(o, it, link);
+    if(!rr.ok) return rr;
+    delete it._stockLinked;
+    return { ok:true, changed:'restore' };
+  }
+  return { ok:true, skipped:true };
+}
+
+async function saveItemStock(orderId, itemIndex, value) {
   const orders = DB.get('orders');
   const idx = orders.findIndex(o => o.id === orderId);
   if (idx < 0) return;
@@ -14068,15 +14462,30 @@ function saveItemStock(orderId, itemIndex, value) {
     showToast('仅销售或管理员可修改备货状态', 'error');
     return;
   }
-  orders[idx].items[itemIndex].stock = (value === '有' || value === '是' ? '有' : '需订货');
-  const flowed = autoDoorConfirmIfAllStocked(orders[idx]);
-  orders[idx].updatedAt = nowStr();
-  DB.set('orders', orders);
-  _pinWriteLock(orderId); // 写入窗口锁：防止同步/重拉期间备货/自动流转状态被旧云端数据覆盖
-  // 立即同步订单表到云端（关键状态变更），避免防抖/切页期间改动丢失
+  const newStock = (value === '有' || value === '是' ? '有' : '需订货');
+  const beforeStock = orders[idx].items[itemIndex].stock;
+  // v2026121003：上门订单按备货状态实时联动库存——勾「有」立即扣、退「需订货」立即还（不提示）。
+  // 联动只针对 type=door 且未彻底删除的单；普通/留仓保持原逻辑（点已下单出库）。
+  let linkMsg = '';
+  if(orders[idx].type === 'door'){
+    const r = await _doorSyncItemStock(orders[idx], itemIndex, newStock);
+    if(!r.ok){ showToast('库存联动失败：' + (r.err||'请检查库存'), 'error', 5000); renderOrderDetail(); return; }
+    if(r.changed === 'deduct') linkMsg = '，已扣减该商品库存';
+    else if(r.changed === 'restore') linkMsg = '，已返还该商品库存';
+  }
+  // 重新取数组（联动可能已改库存并更新订单）
+  const _nowOrders = DB.get('orders');
+  const _nowIdx = _nowOrders.findIndex(o => o.id === orderId);
+  if(_nowIdx < 0) return;
+  if(beforeStock === newStock && !linkMsg){ renderOrderDetail(); return; }
+  _nowOrders[_nowIdx].items[itemIndex].stock = newStock;
+  const flowed = autoDoorConfirmIfAllStocked(_nowOrders[_nowIdx]);
+  _nowOrders[_nowIdx].updatedAt = nowStr();
+  DB.set('orders', _nowOrders);
+  _pinWriteLock(orderId);
   syncOrdersNow().catch(function(){});
   renderOrderDetail();
-  showToast(flowed ? '全部商品已处理（备货/在途/已发货），订单已自动转为「已下单」' : '货到店状态已更新', 'success');
+  showToast((flowed ? '全部商品已处理（备货/在途/已发货），订单已自动转为「已下单」' : '货到店状态已更新') + linkMsg, 'success');
 }
 
 // 上门订单：填写「订货到店」物流单号（管理员/销售可编辑），即时保存并同步；填满后可能触发全绿自动转「已下单」
@@ -15177,8 +15586,8 @@ function exportOrders(){
     else if(activeTab === 'feedback') filtered = filtered.filter(o => o.status === 'feedback');
     else if(activeTab === 'completed') filtered = filtered.filter(o => ['completed','feedback_done'].includes(o.status));
   }
-  // 时间筛选口径（v2026110108 统一）：与利润报表共用 getProfitDate ——
-  //   · 普通单：按下单日期(orderDate)，缺失回退创建时间（北京时间）
+  // 时间筛选口径：与利润报表共用 getProfitDate ——
+  //   · 普通单（v2026121002 改）：待下单不算利润/不进导出；转「已下单」起按确认日期(confirmedAt)归属
   //   · 留仓/上门：必须「已完成」，按完成时间归属（未完成的仓/门单不计入任何月份）
   // 两端同一函数，才能保证「报表总利润」=「导出净利润(扣运费)之和」。
   // 完成时间展示（仅上门/留仓订单在表格末尾单列展示，普通单按下单时间统计故留空）
@@ -15454,11 +15863,8 @@ function exportScheduleOrders(){
     filtered = filtered.filter(function(o){ return doorStatusMap[statusKey].indexOf(o.status) >= 0; });
   }
   if(schKeyword){
-    filtered = filtered.filter(function(o){
-      return (o.customerName||'').indexOf(schKeyword) >= 0 ||
-        (o.phone||'').indexOf(schKeyword) >= 0 ||
-        (o.items||[]).some(function(it){ return (it.name||'').indexOf(schKeyword) >= 0; });
-    });
+    // v2026121006：与列表筛选同口径（含订单号 / 销售备注 / 管理员备注）
+    filtered = filtered.filter(function(o){ return _orderMatchKeyword(o, schKeyword); });
   }
   if(schDateStart){
     filtered = filtered.filter(function(o){ return bjDateKey(completionKeyOf(o)) >= schDateStart; });
@@ -15553,13 +15959,8 @@ function exportWarehouseOrders(){
     filtered = filtered.filter(function(o){ return statusMap[statusKey].indexOf(o.status) >= 0; });
   }
   if(keyword){
-    var kw = keyword.toLowerCase();
-    filtered = filtered.filter(function(o){
-      return o.id.toLowerCase().indexOf(kw) >= 0 ||
-        (o.customerName||'').indexOf(keyword) >= 0 ||
-        (o.phone||'').indexOf(keyword) >= 0 ||
-        (o.items||[]).some(function(it){ return (it.name||'').indexOf(keyword) >= 0; });
-    });
+    // v2026121006：与列表筛选同口径，避免「列表能看到、导出却漏单」
+    filtered = filtered.filter(function(o){ return _orderMatchKeyword(o, keyword); });
   }
   // v2026110108：留仓单按「完成时间」归属（未完成不计入），与利润报表/订单导出同一口径
   if(whDateStart){
@@ -17939,11 +18340,10 @@ function _outboundOnShipped(order){
     // 更后面的状态（shipped/feedback/completed/feedback_done）保留为兜底入口：
     // 正常流转已在此前扣过，靠 order._stockDeducted 拦截，不会重复扣减。
     if(order.status === 'pending') return;
-    // v2026111305：上门订单出库时点改为「已完成」（管理员点完成才扣库存+写台账），
-    // 待下单→已下单（含备货齐自动流转 autoDoorConfirmIfAllStocked / markItemOrdered 确认回调）
-    // 阶段不再出库；已完成时点的扣减由 updateOrderStatus / completeDoorOrderFromDetail 触发，
-    // 此处放行 door+completed 作为录单号等旁路的兜底入口。
-    if(order.type === 'door' && order.status !== 'completed') return;
+    // v2026121003：上门订单库存已改由「备货状态」实时联动（勾有扣/退订货还/点完成兜底），
+    // 不再走这个整单出库口——整单扣会把「需订货」行也扣掉，且绕开 _stockLinked 幂等记录。
+    // 普通/留仓仍走原逻辑（非 pending 即出库）。
+    if(order.type === 'door') return;
     const _mode = (DB.get('stockMode') === 'strict' ? 'strict' : 'loose');
     if(_mode !== 'loose'){
       const _chk = _strictOutboundAllowed(order);
@@ -22192,13 +22592,8 @@ async function renderSchedule(){
 
   // 关键词检索（订单号/客户姓名/电话/商品）——v2026120501 补订单号检索
   if(schKeyword){
-    var schKw = schKeyword.toLowerCase();
-    orders = orders.filter(function(o){
-      return (o.id||'').toLowerCase().indexOf(schKw) >= 0 ||
-        (o.customerName||'').indexOf(schKeyword) >= 0 ||
-        (o.phone||'').indexOf(schKeyword) >= 0 ||
-        (o.items||[]).some(function(it){ return (it.name||'').indexOf(schKeyword) >= 0; });
-    });
+    // v2026121006：统一走 _orderMatchKeyword（含订单号 / 销售备注 / 管理员备注）
+    orders = orders.filter(function(o){ return _orderMatchKeyword(o, schKeyword); });
   }
   // 日期范围筛选（按上门日期）
   if(schDateStart){
@@ -22310,7 +22705,7 @@ async function renderSchedule(){
       var doorCanStock = isAdmin || currentUser.role === 'operator';
       var showStock = statusKey === 'pending';
       // v2026110616 布局对齐普通订单待下单：外层列宽收紧（备注110/日期90/操作88，客户限宽），admin 子表去掉损耗列。
-      html += '<div class="table-wrap"><table><thead><tr><th style="width:150px">客户</th><th>商品明细</th><th style="width:110px;text-align:center">订单备注</th><th style="width:90px;text-align:center">上门日期</th><th style="width:88px;text-align:center">操作</th></tr></thead><tbody>';
+      html += '<div class="table-wrap"><table><thead><tr><th style="width:150px">客户</th><th>商品明细</th><th style="width:170px;text-align:center">订单备注</th><th style="width:90px;text-align:center">上门日期</th><th style="width:88px;text-align:center">操作</th></tr></thead><tbody>';
       sorted.forEach(function(o){
         var opHtml = '<button class="btn btn-primary btn-sm" onclick="viewOrder(\''+o.id+'\')">查看</button>';
         html += '<tr>';
@@ -22335,17 +22730,17 @@ async function renderSchedule(){
           html += '</tr>';
         });
         html += '</tbody></table></td>';
-        var _dRemark = o.remark ? '<span title="'+escAttr(o.remark)+'" style="display:inline-block;max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle">'+escapeHtml(o.remark)+'</span>' : '<span style="color:var(--text-muted)">-</span>';
-        html += '<td style="vertical-align:top;font-size:12px;text-align:center">'+_dRemark+'</td>';
+        // v2026121006：上门列表备注列统一走 orderRemarkCellHtml（销售备注 + 管理员备注带标识）
+        html += '<td style="vertical-align:top;font-size:12px;text-align:left;padding:8px 6px">'+orderRemarkCellHtml(o, { maxWidth: 160 })+'</td>';
         html += '<td style="vertical-align:top;font-size:12px;text-align:center;white-space:nowrap">'+formatOrderDate(doorDateOf(o))+'</td>';
         html += '<td style="text-align:center;vertical-align:top">'+opHtml+'</td></tr>';
       });
       html += '</tbody></table></div>';
     } else {
-    html += '<div class="table-wrap"><table><thead><tr><th>客户</th><th>状态</th><th>备注</th><th>上门日期</th><th>操作</th></tr></thead><tbody>';
+    html += '<div class="table-wrap"><table><thead><tr><th>客户</th><th>状态</th><th style="width:170px">订单备注</th><th>上门日期</th><th>操作</th></tr></thead><tbody>';
       if(sorted.length){
       sorted.forEach(function(o){
-        var opHtml = '<button class="btn btn-primary btn-sm" onclick="viewOrder(\''+o.id+'\')">查看</button>'; html += '<tr><td>'+orderIdCell(o.id)+'<br>'+escapeHtml(displayNameOf(o))+_phoneCopyBtn(o)+'</td><td>'+statusTag(o.status)+'</td><td>'+(o.remark||'-')+'</td><td>'+formatOrderDate(doorDateOf(o))+'</td><td style="text-align:center">'+opHtml+'</td></tr>';
+        var opHtml = '<button class="btn btn-primary btn-sm" onclick="viewOrder(\''+o.id+'\')">查看</button>'; html += '<tr><td>'+orderIdCell(o.id)+'<br>'+escapeHtml(displayNameOf(o))+_phoneCopyBtn(o)+'</td><td>'+statusTag(o.status)+'</td><td style="font-size:12px;text-align:left">'+orderRemarkCellHtml(o, { maxWidth: 160 })+'</td><td>'+formatOrderDate(doorDateOf(o))+'</td><td style="text-align:center">'+opHtml+'</td></tr>';
       });
     }
     html += '</tbody></table></div>';
@@ -22368,9 +22763,9 @@ function showScheduleDayOrders(dateStr){
   var el = document.getElementById('scheduleDayOrders');
   if(!el) return;
   if(!dayOrders.length){ el.innerHTML = ''; return; }
-  var html = '<div class="detail-section card"><h4 style="margin-bottom:10px">'+dateStr+' 的上门订单</h4><div class="table-wrap"><table><thead><tr><th>客户</th><th>状态</th><th>备注</th><th>上门日期</th><th>操作</th></tr></thead><tbody>';
+  var html = '<div class="detail-section card"><h4 style="margin-bottom:10px">'+dateStr+' 的上门订单</h4><div class="table-wrap"><table><thead><tr><th>客户</th><th>状态</th><th style="width:170px">订单备注</th><th>上门日期</th><th>操作</th></tr></thead><tbody>';
   dayOrders.forEach(function(o){
-    var opHtml = '<button class="btn btn-primary btn-sm" onclick="viewOrder(\''+o.id+'\')">查看</button>'; html += '<tr><td>'+orderIdCell(o.id)+'<br>'+escapeHtml(displayNameOf(o))+_phoneCopyBtn(o)+'</td><td>'+statusTag(o.status)+'</td><td>'+(o.remark||'-')+'</td><td>'+formatOrderDate(doorDateOf(o))+'</td><td style="text-align:center">'+opHtml+'</td></tr>';
+    var opHtml = '<button class="btn btn-primary btn-sm" onclick="viewOrder(\''+o.id+'\')">查看</button>'; html += '<tr><td>'+orderIdCell(o.id)+'<br>'+escapeHtml(displayNameOf(o))+_phoneCopyBtn(o)+'</td><td>'+statusTag(o.status)+'</td><td style="font-size:12px;text-align:left">'+orderRemarkCellHtml(o, { maxWidth: 160 })+'</td><td>'+formatOrderDate(doorDateOf(o))+'</td><td style="text-align:center">'+opHtml+'</td></tr>';
   });
   html += '</tbody></table></div></div>';
   el.innerHTML = html;
@@ -22400,12 +22795,8 @@ async function renderWarehouse(){
     filtered = filtered.filter(function(o){ return statusMap[statusKey].indexOf(o.status) >= 0; });
   }
   if(keyword){
-    filtered = filtered.filter(function(o){
-      return o.id.toLowerCase().indexOf(keyword.toLowerCase()) >= 0 ||
-        (o.customerName||'').indexOf(keyword) >= 0 ||
-        (o.phone||'').indexOf(keyword) >= 0 ||
-        (o.items||[]).some(function(it){ return (it.name||'').indexOf(keyword) >= 0; });
-    });
+    // v2026121006：与订单管理列表同口径（含销售备注 / 管理员备注）
+    filtered = filtered.filter(function(o){ return _orderMatchKeyword(o, keyword); });
   }
   // 日期范围筛选
   if(whDateStart){
@@ -22475,7 +22866,7 @@ async function renderWarehouse(){
   if(filtered.length){
     if(statusKey === 'confirmed'){
       // 已下单：展开商品明细表格（参考订单管理 confirmed tab）
-      html += '<div class="table-wrap"><table><thead><tr><th>客户</th><th>商品明细</th><th>操作</th></tr></thead><tbody>';
+      html += '<div class="table-wrap"><table><thead><tr><th>客户</th><th>商品明细</th><th style="width:200px;text-align:center">订单备注</th><th>操作</th></tr></thead><tbody>';
       filtered.forEach(function(o){
         html += '<tr>';
         html += '<td style="vertical-align:top">'+orderIdCell(o.id)+'<br>'+_whDueNameHtml(o, (escapeHtml(displayNameOf(o))||'-'))+_phoneCopyBtn(o)+'<br><span style="font-size:11px;color:var(--text-muted)">'+escapeHtml(o.phone||'')+'</span></td>';
@@ -22494,6 +22885,8 @@ async function renderWarehouse(){
           html += '</tr>';
         });
         html += '</tbody></table></td>';
+        // v2026121006：留仓已下单列表此前没有备注列，跟进时看不到备注
+        html += '<td style="vertical-align:top;font-size:12px;text-align:left;padding:8px 6px">'+orderRemarkCellHtml(o, { maxWidth: 190 })+'</td>';
         html += '<td style="text-align:center"><button class="btn btn-primary btn-sm" onclick="viewOrder(\''+o.id+'\')">查看</button></td></tr>';
       });
       html += '</tbody></table></div>';
@@ -22506,7 +22899,7 @@ async function renderWarehouse(){
       const whCanStock = isAdmin || currentUser.role === 'operator';
       // v2026110616 布局对齐普通订单待下单：外层列宽收紧（备注110/日期90/操作88，客户限宽防长单号撑爆），
       // admin 子表去掉损耗列（同普通订单待下单：成本/利润即可，损耗在已下单/详情/导出仍有），名称列恢复可读。
-      html += '<div class="table-wrap"><table><thead><tr><th style="width:150px">客户</th><th>商品明细</th><th style="width:110px;text-align:center">订单备注</th><th style="width:90px;text-align:center">发货日期</th><th style="width:88px;text-align:center">操作</th></tr></thead><tbody>';
+      html += '<div class="table-wrap"><table><thead><tr><th style="width:150px">客户</th><th>商品明细</th><th style="width:170px;text-align:center">订单备注</th><th style="width:90px;text-align:center">发货日期</th><th style="width:88px;text-align:center">操作</th></tr></thead><tbody>';
       filtered.forEach(function(o){
         var opHtml = '<button class="btn btn-primary btn-sm" onclick="viewOrder(\''+o.id+'\')">查看</button>';
         html += '<tr>';
@@ -22529,14 +22922,14 @@ async function renderWarehouse(){
           html += '</tr>';
         });
         html += '</tbody></table></td>';
-        const _whRemark = o.remark ? '<span title="'+escAttr(o.remark)+'" style="display:inline-block;max-width:100px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;vertical-align:middle">'+escapeHtml(o.remark)+'</span>' : '<span style="color:var(--text-muted)">-</span>';
-        html += '<td style="vertical-align:top;font-size:12px;text-align:center">'+_whRemark+'</td>';
+        // v2026121006：留仓列表备注列统一走 orderRemarkCellHtml（销售备注 + 管理员备注带标识）
+        html += '<td style="vertical-align:top;font-size:12px;text-align:left;padding:8px 6px">'+orderRemarkCellHtml(o, { maxWidth: 160 })+'</td>';
         html += '<td style="vertical-align:top;font-size:12px;text-align:center;white-space:nowrap">'+(o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>')+'</td>';
         html += '<td style="text-align:center;vertical-align:top">'+opHtml+'</td></tr>';
       });
       html += '</tbody></table></div>';
     } else {
-      html += '<div class="table-wrap"><table><thead><tr><th>客户</th><th>状态</th><th>备注</th>'+(isAdmin?'<th>利润/损耗</th>':'')+'<th>发货日期</th><th>操作</th></tr></thead><tbody>';
+      html += '<div class="table-wrap"><table><thead><tr><th>客户</th><th>状态</th><th style="width:170px">订单备注</th>'+(isAdmin?'<th>利润/损耗</th>':'')+'<th>发货日期</th><th>操作</th></tr></thead><tbody>';
       filtered.forEach(function(o){
         var totalWaste = (o.items||[]).reduce(function(s,it){ return s + (parseInt(it.waste)||0); }, 0);
         var profit = calcOrderProfit(o);
@@ -22551,7 +22944,7 @@ async function renderWarehouse(){
             + '<button class="btn btn-default btn-sm" title="一键复制物流信息" onclick="copyLogisticsInfo(\''+o.id+'\')">一键复制物流信息</button>'
             + '</div>';
         }
-        html += '<tr><td>'+orderIdCell(o.id)+'<br>'+_whDueNameHtml(o, (o.customerName||'-'))+_phoneCopyBtn(o)+'<br><span style="font-size:11px;color:var(--text-muted)">'+(o.phone||'')+'</span></td><td>'+statusTag(o.status)+'</td><td>'+(o.remark||'-')+'</td>'+(isAdmin?'<td style="text-align:center"><div style="font-weight:600;color:'+profitColor+'">'+money(profit)+'</div><div style="font-size:11px;color:var(--text-muted)">损耗 '+money(totalWaste)+'</div></td>':'')+'<td>'+(o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>')+'</td><td style="text-align:center">'+opHtml+'</td></tr>';
+        html += '<tr><td>'+orderIdCell(o.id)+'<br>'+_whDueNameHtml(o, (o.customerName||'-'))+_phoneCopyBtn(o)+'<br><span style="font-size:11px;color:var(--text-muted)">'+(o.phone||'')+'</span></td><td>'+statusTag(o.status)+'</td><td style="font-size:12px;text-align:left">'+orderRemarkCellHtml(o, { maxWidth: 160 })+'</td>'+(isAdmin?'<td style="text-align:center"><div style="font-weight:600;color:'+profitColor+'">'+money(profit)+'</div><div style="font-size:11px;color:var(--text-muted)">损耗 '+money(totalWaste)+'</div></td>':'')+'<td>'+(o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>')+'</td><td style="text-align:center">'+opHtml+'</td></tr>';
       });
       html += '</tbody></table></div>';
     }
@@ -22748,7 +23141,16 @@ function getProfitDate(order){
     // 这里 camel/snake 都兼容，完成时间优先 completedAt，其次 completionDate，再兜底下单/创建时间。
     return fmtDateCN(order.completedAt || order.completed_at) || toPlain(order.completionDate || order.completion_date) || toPlain(order.orderDate || order.order_date) || fmtDateCN(order.createdAt || order.created_at) || '';
   }
-  // 普通订单：提交即算，归属到下单日期（缺失回退创建时间）
+  // v2026121002：普通订单改为「已下单才算利润」——待下单(pending)不算，
+  // 转 confirmed 及之后才计入，归属到确认日期 confirmedAt。
+  // 场景：12-01 提交、12-03 点已下单 → 利润归到 12-03（而非 12-01）。
+  // 回退到 pending 时利润自动从报表移除（用户确认口径），重新确认时用新的 confirmedAt 归属。
+  // 变更前的历史 confirmed 单若确认时间缺失，回退下单日期兜底（保证不丢历史利润）。
+  var _st = order.status;
+  if(!_st || _st === 'pending') return '';
+  var _cd = fmtDateCN(order.confirmedAt || order.confirmed_at);
+  if(_cd) return _cd;
+  // confirmedAt 缺失（历史数据）：已推进到已下单及之后的单，用下单/创建时间兜底
   return toPlain(order.orderDate || order.order_date) || fmtDateCN(order.createdAt || order.created_at) || '';
 }
 /* ============ 人员管理 ============ */
@@ -23072,15 +23474,15 @@ async function renderDashboard2(){
     s.orderCount++;
     totalOrders++;
     (o.items||[]).forEach(it => {
-      const prod = products.find(p => p.id === it.productId);
-      const cost = effectiveItemCost(o, it);
-      const rev = it.price * it.qty;
-      const prof = rev - cost * it.qty;
+      const rev = (Number(it.price)||0) * (Number(it.qty)||0);
       s.revenue += rev;
-      s.profit += prof;
       totalRevenue += rev;
-      totalProfit += prof;
     });
+    // v2026121001：利润统一走 calcOrderProfit——原逐行 rev-cost*qty 未扣损耗/售后/运费，
+    // 与首页看板(L7393)及利润报表口径分裂，有损耗/运费的单在此虚高。
+    const prof = calcOrderProfit(o);
+    s.profit += prof;
+    totalProfit += prof;
   });
 
   html += `<div class="stat-grid">`;
