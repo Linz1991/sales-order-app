@@ -1809,7 +1809,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026121007</div>
+          <div class="brand-sub">v2026121111</div>
         </div>
       </div>
     </div>
@@ -3098,7 +3098,12 @@ const DB = {
     // 订单 items 中需跨端同步的「逐商品标量字段」：合并结果该字段为空时从本地/云端同 index 项补回（只补不删）。
     // 新增同步字段只需在此登记，无需再在下方写补丁块（#2 重构：收敛散落补丁）。
     const ITEM_SYNC_SCALAR_FIELDS = [
-      { key: 'trackingNo', isEmpty: function(v){ return !(v && ('' + v).trim()); } }
+      { key: 'trackingNo', isEmpty: function(v){ return !(v && ('' + v).trim()); } },
+      // v2026121110：上门备货联动标记 _stockLinked={wh,qty,at} 按 index「只补不删」。
+      // 根因：勾「有」扣库存后写入该隐藏字段，但云端旧副本在整行 LWW 胜出时会被抹掉，
+      // 退「需订货」就找不到扣减记录 → 返还被跳过（碧云泉 T5Max 12-11 孤儿扣减 1 台）。
+      // 登记后本地新写的 link 不再被云端旧 items 覆盖丢失；删除方向由下方净额兜底 + 写锁窗口保证。
+      { key: '_stockLinked', isEmpty: function(v){ return !(v && typeof v === 'object' && v.wh); } }
       // 注：waste 已移出「只补不删」名单，改为下方「字段级编辑时间戳(_wasteAt)合并」(治本)，
       // 以根治"整行 LWW + isEmpty(0)=false"导致损耗被旧副本的 0 覆盖丢失。
     ];
@@ -7389,7 +7394,10 @@ async function renderDashboard(){
   if(isAdmin){
     // 今日统计（参考销售员首页）
     // 排除已删除订单，避免统计虚高
-    const activeOrders = orders.filter(o => !isOrderDeleted(o));
+    // v2026121105：与报表/导出的「三判」一致——再排除全局删除名单 _deletedOrderIds，
+    // 否则只在删除名单里的订单会被首页今日利润错误计入（虚高）。
+    const _homeDeletedIds = DB.get('_deletedOrderIds') || [];
+    const activeOrders = orders.filter(o => !isOrderDeleted(o) && _homeDeletedIds.indexOf(o.id) < 0);
     // 时区修正（2026-08-16）：created_at 由 nowStr()(本地墙钟、不带时区) 存入 timestamptz 被当作 UTC，
     // 故存储值的 YYYY-MM-DD 前缀即等于「北京提交日期」。直接取前缀判定，避免 new Date() 在本地时区
     // 二次转换，使傍晚(北京16-24点)提交的订单跨日误判到「明天」，造成首页/列表"今日"漏单。
@@ -7407,7 +7415,12 @@ async function renderDashboard(){
     const todayOrders = activeOrders.filter(o => dateKey(o.createdAt) === todayStr);
     const todaySales = todayOrders.reduce((s,o)=>s+(o.total||0),0);
     const todayOrderCount = todayOrders.length;
-    const todayProfit = activeOrders.filter(o => calcProfitDate(o) === todayStr).reduce((s,o)=>s+calcOrderProfit(o),0);
+    // v2026121101：发生制——今日利润 = 当日归属订单的商品利润（加回订单行不再扣的售后损耗）
+    //               - 今日「提交」的全部售后损耗（按提交日，与报表/导出同口径）
+    const _todayOrderProfit = activeOrders.filter(o => calcProfitDate(o) === todayStr)
+      .reduce((s,o)=>s + (calcOrderProfit(o) + orderAfterSaleLoss(o)), 0);
+    const _todayLoss = _lossBySubmitDay(todayStr, todayStr).reduce((s,r)=>s + (Number(r.loss)||0), 0);
+    const todayProfit = _round2(_todayOrderProfit - _todayLoss);
     // 售后工单卡片：未完结（待处理 + 处理中）之和；点击进入「待处理」列表。口径与销售首页完全一致。
     const afterSaleOpen = _openAftersaleCount(aftersales);
 
@@ -7457,7 +7470,10 @@ async function renderDashboard(){
   }else{
     // 销售首页新版仪表盘
     // 必须与订单列表/回收站保持一致：排除已删除订单，避免首页数字虚高
-    const activeOrders = orders.filter(o => !isOrderDeleted(o));
+    // v2026121105：与报表/导出的「三判」一致——再排除全局删除名单 _deletedOrderIds，
+    // 否则只在删除名单里的订单会被首页今日利润错误计入（虚高）。
+    const _homeDeletedIds = DB.get('_deletedOrderIds') || [];
+    const activeOrders = orders.filter(o => !isOrderDeleted(o) && _homeDeletedIds.indexOf(o.id) < 0);
     const myOrders = activeOrders.filter(o => o.salesId === currentUser.id);
     // 时区修正（2026-08-16）：created_at 由 nowStr()(本地墙钟、不带时区) 存入 timestamptz 被当作 UTC，
     // 故存储值的 YYYY-MM-DD 前缀即等于「北京提交日期」。直接取前缀判定，避免 new Date() 在本地时区
@@ -12631,7 +12647,14 @@ function confirmSetOrderCompleted(orderId){
 async function _doorCompleteStockFallback(order){
   if(!order || order._stockDeducted) return true;
   const need = (order.items||[]).map(function(it,i){ return {it:it,i:i}; })
-    .filter(function(x){ return x.it && x.it.productId && !x.it._stockLinked && (Number(x.it.qty)||0)>0; });
+    // v2026121110：陈旧 link（对应仓净出库已为 0）也要纳入兜底，由 _doorSyncItemStock 作废后正常补扣，
+    // 否则「合并补回的过期 link」会让点完成时该行被误判为已扣过而漏扣。
+    .filter(function(x){
+      if(!x.it || !x.it.productId || (Number(x.it.qty)||0) <= 0) return false;
+      if(!x.it._stockLinked) return true;
+      const _lw = (x.it._stockLinked.wh && String(x.it._stockLinked.wh).trim()) || '本仓';
+      return _outQtyDoneInWh(order.id, x.it.productId, _lw) <= 0;
+    });
   if(!need.length){ order._stockDeducted = true; return true; }
   const _mode = (DB.get('stockMode') === 'strict' ? 'strict' : 'loose');
   if(_mode !== 'loose'){
@@ -14372,6 +14395,10 @@ async function saveAdminOrder(orderId){
 //   ③ 改发货仓 → 先还旧仓、再按新仓扣（按实际情况）；④ 点完成 → 只对尚未扣过的「需订货」行兜底扣。
 // 幂等：每行用 items[i]._stockLinked={wh,qty,at} 记录已扣的仓与量；流水 rel_id=订单号、remark 带
 // 「上门备货联动」标记，便于审计。本仓走 applyStockChange（真扣+流水），他仓有货扣他仓、不足直发留痕。
+// v2026121109：退「需订货」/改仓返还时，他仓改按「流水净额」冲销（只还真扣过的量，直发留痕仅冲销
+// 流水不加库存），修掉「他仓库存不足时按整行数量全额返还、该仓凭空多出差额」的口径缺口。
+// v2026121110：_stockLinked 纳入 _mergeById 只补不删白名单（按 index），且联动入口改为按流水净额
+// 补写丢失的 link —— 修掉「同步合并把标记冲掉 → 退需订货不返还 / 再勾有重复扣」的孤儿扣减。
 function _doorWhOf(order, it){
   return (it && it.shipWarehouse && String(it.shipWarehouse).trim()) || (order && order.shipWarehouse && String(order.shipWarehouse).trim()) || '本仓';
 }
@@ -14409,9 +14436,40 @@ async function _doorRestoreOne(order, it, link){
   if(wh === '本仓'){
     return await applyStockChange({ productId:it.productId, delta:+qty, type:'outbound_reverse', warehouse:'本仓', relId:order.id, remark:_rmk });
   }
-  // 他仓原扣：按当时扣的量冲销（outbound 部分返还、outbound_other 留痕冲销）
-  const rev = await applyStockChange({ productId:it.productId, delta:+qty, type:'outbound_reverse', warehouse:wh, relId:order.id, remark:_rmk + ' · ' + wh + '仓' });
-  return rev;
+  // v2026121109：他仓按「流水净额」冲销，不能按整行数量全额还。
+  // 勾「有」时 _doorDeductOne 对该仓只扣 min(数量, 该仓库存)=deduct，差额写 outbound_other 直发留痕
+  //（本来就没扣库存）；若这里按 link.qty 全额 outbound_reverse，该仓会凭空多出差额那几台。
+  // 口径对齐 restoreStockForOrder：按订单+商品+该仓分组，outbound 真返还、outbound_other 只冲销流水；
+  // 并用 _reverseQtyDone 算已冲销差额，重复调用/改仓不会重复还。
+  const _logs = DB.get('stock_logs') || [];
+  const _groups = {};
+  _logs.forEach(function(l){
+    if(!l || l.relId !== order.id || l.productId !== it.productId) return;
+    if((l.warehouse || '本仓') !== wh) return;
+    if(l.type !== 'outbound' && l.type !== 'outbound_other') return;
+    if(!_groups[l.type]) _groups[l.type] = { type:l.type, productName:l.productName || '', qty:0 };
+    _groups[l.type].qty += Math.abs(Number(l.delta) || 0);
+  });
+  let _anyFail = false, _failMsg = '';
+  const _keys = Object.keys(_groups);
+  for(let _i=0; _i<_keys.length; _i++){
+    const g = _groups[_keys[_i]];
+    const revType = (g.type === 'outbound') ? 'outbound_reverse' : 'outbound_other_reverse';
+    const remain = g.qty - _reverseQtyDone(order.id, it.productId, wh, revType);
+    if(remain <= 0) continue;
+    if(g.type === 'outbound'){
+      const r = await applyStockChange({ productId:it.productId, delta:+remain, type:'outbound_reverse', warehouse:wh, relId:order.id, remark:_rmk + ' · ' + wh + '仓' });
+      if(!r.ok){ _anyFail = true; _failMsg = r.err || ''; }
+    }else{
+      writeStockLog({
+        productId:it.productId, productName:g.productName, type:'outbound_other_reverse', delta:+remain,
+        beforeQty:0, afterQty:0, warehouse:wh, relId:order.id,
+        operator:(currentUser && currentUser.name) || '',
+        remark:_rmk + ' · ' + wh + '仓 · 冲销直发留痕（不返还库存）'
+      });
+    }
+  }
+  return { ok:!_anyFail, err:_failMsg };
 }
 // 统一处理单品备货状态变化后的库存联动；status 为 '有'/'是' 则扣，否则还。
 async function _doorSyncItemStock(order, itemIndex, forceStock){
@@ -14421,15 +14479,28 @@ async function _doorSyncItemStock(order, itemIndex, forceStock){
   if(idx < 0) return { ok:false, err:'订单不存在' };
   const it = o.items[itemIndex];
   if(!it) return { ok:false, err:'商品不存在' };
-  // 旧数据迁移兜底：上门单勾「有」但无 _stockLinked（旧规则点完成整单扣过）的行，
-  // 首次操作时按该行流水净出库量判断——已扣够则补写 link，避免勾「有」时重复扣一遍。
-  if(!it._stockLinked && o._stockDeducted && (it.stock === '有' || it.stock === '是')){
-    const _done = _outQtyAlreadyDone(o.id, it.productId);
-    if(_done >= (Number(it.qty)||0)){
-      it._stockLinked = { wh:_doorWhOf(o,it), qty:(Number(it.qty)||0), at:nowStr(), migrated:true };
+  // v2026121110：按流水净额补写 _stockLinked（不再依赖 _stockDeducted / it.stock）。
+  // 旧写法只在「_stockDeducted 且 stock=有」时迁移，而上门单走单品扣减从不打 _stockDeducted，
+  // 且退成「需订货」时 stock 已变——一旦 link 被同步合并冲掉，就既找不到返还记录、又无法防重复扣。
+  // 改为纯看「本订单+本商品+本行发货仓」的流水净出库量（_outQtyDoneInWh，按仓隔离）：
+  // 已扣够整行数量就补写 link（勾「有」→ 判定已扣过不重复扣；退「需订货」→ 走下面 if(link)
+  // 正常返还，本仓按 link.qty 全额、他仓按 1109 流水净额冲销）。
+  // 净额为 0（没扣过/已还清）则不补，退订直接跳过，不会凭空多还。
+  if(!it._stockLinked){
+    const _wh0 = _doorWhOf(o, it);
+    const _done = _outQtyDoneInWh(o.id, it.productId, _wh0);
+    if(_done > 0 && _done >= (Number(it.qty)||0)){
+      it._stockLinked = { wh:_wh0, qty:(Number(it.qty)||0), at:nowStr(), migrated:true };
     }
   }
   const isHave = (forceStock != null) ? (forceStock === '有' || forceStock === '是') : (it.stock === '有' || it.stock === '是');
+  // v2026121110：link 必须与「该仓真实未冲销的扣减」对得上，否则视为合并补回的陈旧 link 作废。
+  // 白名单「只补不删」可能在退订后从旧云端副本把 link 补回来；不清掉会导致
+  // 勾「有」漏扣（判定已扣过）或退订多还（本仓按 link.qty 全额返还，但净额已 0）。
+  if(it._stockLinked){
+    const _lwh = (it._stockLinked.wh && String(it._stockLinked.wh).trim()) || '本仓';
+    if(_outQtyDoneInWh(o.id, it.productId, _lwh) <= 0) delete it._stockLinked;
+  }
   const link = it._stockLinked;
   if(isHave){
     if(link && link.qty === (Number(it.qty)||0) && (link.wh||'本仓') === _doorWhOf(o,it)) return { ok:true, skipped:true }; // 已按当前口径扣过
@@ -15610,23 +15681,28 @@ function exportOrders(){
   const expSalesId = window._expSalesId || '';
   if(expSalesId){ filtered = filtered.filter(o => _asOwnerKey(o) === expSalesId); }
 
+  // v2026121104：先算该区间按提交日归属的售后损耗行——空区间判断要用。
+  // 若区间内没有订单利润归属、但有售后提交，则这些损耗仍应独立成行导出（不能报「无数据」）。
+  var _expLossRows = (hasDateRange && typeof _lossBySubmitDay === 'function') ? _lossBySubmitDay(expStart, expEnd, expSalesId, '') : [];
   // 当前标签无数据：自动回退导出全部非上门订单，避免"点了没反应"
   if(!filtered.length){
-    // 但「负责人筛选」是显式意图，空结果不能悄悄回退成全部（否则会导出成别人的单）
-    if(expSalesId){ showToast('该负责人下没有符合条件的订单，请调整筛选后重试','error'); return; }
-    // v2026110109：选了日期范围也是显式意图 —— 该区间没单就必须报「无数据」，
+    // 但「负责人筛选」是显式意图：无订单且也无该负责人的售后损耗，才报无数据（防导出成别人的单）
+    if(expSalesId && !_expLossRows.length){ showToast('该负责人下没有符合条件的订单，请调整筛选后重试','error'); return; }
+    // v2026110109 + v2026121104：选了日期范围时，该区间既没订单、也没售后损耗才算「无数据」；
     // 绝不能回退成「导出全部」（否则用户拿到的表里全是区间外的单，对账会被误导）。
-    if(hasDateRange){
+    if(hasDateRange && !_expLossRows.length){
       showToast('所选时间段内没有符合条件的订单，请调整日期范围后重试','error'); return;
     }
-    const fallback = orders.slice().sort((a,b)=>_createdAtDesc(a,b)); // 全部类型（含上门）
-    if(fallback.length){
-      filtered = fallback;
-      const tabLabelMap = { pending:'待下单', confirmed:'已下单', feedback:'待反馈', completed:'已完成', all:'全部' };
-      showToast('当前「'+(tabLabelMap[activeTab]||activeTab)+'」标签下没有订单，已为您导出全部订单','info');
-    } else {
-      showToast('当前没有可导出的订单（上门订单请到「上门订单」页面导出）','error');
-      return;
+    // 仅「无日期范围」时才走 tab 空结果回退；有日期范围但有损耗行时保持 filtered 为空、继续导损耗行
+    if(!hasDateRange){
+      const fallback = orders.slice().sort((a,b)=>_createdAtDesc(a,b)); // 全部类型（含上门）
+      if(fallback.length){
+        filtered = fallback;
+        const tabLabelMap = { pending:'待下单', confirmed:'已下单', feedback:'待反馈', completed:'已完成', all:'全部' };
+        showToast('当前「'+(tabLabelMap[activeTab]||activeTab)+'」标签下没有订单，已为您导出全部订单','info');
+      } else {
+        showToast('当前没有可导出的订单（上门订单请到「上门订单」页面导出）','error'); return;
+      }
     }
   }
 
@@ -15647,9 +15723,8 @@ function exportOrders(){
   // 会累计出几分尾差，末行吸收差额，保证「导出列合计 == 报表总利润」分毫不差。
   let _npShown = 0, _npExact = 0;
   filtered.forEach(o => {
-    const afterSaleLoss = orderAfterSaleLoss(o);
-    // v2026110411：有关联售后的订单在类型列直接标出「X(含售后)」——用户按类型透视/筛选时
-    // 才能看见这些单（关联售后本身不单独成行，损耗扣在本单净利润里，见下方售后损耗列）。
+    // v2026121101：售后损耗不再扣在订单行，改由表尾按「提交日」独立成行（发生制）；
+    // 类型列保留「X(含售后)」标记，提示该单历史有关联售后（金额见独立行）。
     const _typeCell = (typeLabel[o.type||'normal']||o.type) + (orderHasAfterSale(o) ? '(含售后)' : '');
     const address = [o.province,o.city,o.district,o.region,o.address].filter(Boolean).join(' ');
     const items = (o.items&&o.items.length) ? o.items : [{ name:'(无商品)', price:0, qty:0, productId:null, waste:0 }];
@@ -15665,23 +15740,16 @@ function exportOrders(){
       const subtotalExact = price*qty;
       const costExact = effectiveItemCost(o, it, _pmap) * qty;
       const wasteExact = Number(it.waste) || 0;
-      const isLastRow = idx === items.length - 1;
-      // v2026110410：售后损耗按「分」精确分摊，末行吸收余数——50/6=8.3333 这类无限小数逐行
-      // round2 会累计出几分尾差；按分分摊后每行净利润天然 ≤2 位小数，列合计与报表分毫不差。
-      const _asCents = Math.round(afterSaleLoss * 100);
-      const _perCents = items.length > 0 ? Math.floor(_asCents / items.length) : 0;
-      const lossExact = (isLastRow ? (_asCents - _perCents * (items.length - 1)) : _perCents) / 100;
-      // 首行承担整单运费，使「净利润(扣运费)」列合计 = 商品总利润 - 整单运费
-      const netProfit = _round2(subtotalExact - costExact - wasteExact - lossExact - (idx === 0 ? _frTotal : 0));
+      // v2026121101：订单行只算商品毛利 - 商品损耗 - 运费（不含售后损耗；损耗见表尾独立行）
+      const netProfit = _round2(subtotalExact - costExact - wasteExact - (idx === 0 ? _frTotal : 0));
       _npShown += netProfit;
-      _npExact += subtotalExact - costExact - wasteExact - lossExact - (idx === 0 ? _frTotal : 0);
+      _npExact += subtotalExact - costExact - wasteExact - (idx === 0 ? _frTotal : 0);
       const subtotal = Math.round(subtotalExact);
       const itemCost = Math.round(costExact);
       const itemWaste = Math.round(wasteExact);
       const freightCell = (idx === 0) ? _round2(_frTotal) : '';
-      // 售后损耗跟订单走：仅在订单首行展示，避免重复计入
-      // v2026110411：保留角分（旧版 Math.round 会把 20.5 显示成 21，售后损耗列合计与售后表差钱）
-      const showAfterSaleLoss = (idx === 0) ? _round2(afterSaleLoss) : '';
+      // v2026121101：售后损耗已改由表尾按提交日独立成行，订单行此列留空
+      const showAfterSaleLoss = '';
       rows.push([
         o.id, _typeCell, statusLabel[o.status]||o.status,
         o.customerName||'', o.phone||'', address, o.salesName||'',
@@ -15694,16 +15762,20 @@ function exportOrders(){
   // v2026110108：无订单客户售后损耗（无关联订单，利润报表单独扣减）——导出时同样逐笔列在表尾，
   // 按售后「提交日期」归属本期，以负利润计入「净利润(扣运费)」列，保证与报表总利润严格对齐。
   if(hasDateRange){
-    const _walkinRows = (typeof _walkinLossList === 'function') ? _walkinLossList(expStart, expEnd, expSalesId, '') : [];
-    _walkinRows.forEach(function(w, wi){
-      const _names = (w.items && w.items.length) ? w.items.map(function(it){ return it.name || '-'; }).join(' / ') : '无订单客户售后（未填商品）';
+    // v2026121101：发生制——全部售后损耗（关联订单 + 无订单 + 快照老单）按「提交日」独立成行。
+    // 这样按提交日期筛选导出时，当期提交的售后损耗必然出现（用户 12-11 提交售后的核心诉求）。
+    const _lossRows = _expLossRows; // v2026121104：复用空区间判断时已算好的损耗行，避免重复遍历
+    _lossRows.forEach(function(w, wi){
+      const _names = (w.items && w.items.length) ? w.items.map(function(it){ return it.name || '-'; }).join(' / ') : '售后损耗（未填商品）';
       const _qty = (w.items || []).reduce(function(s,it){ return s + (Number(it.qty)||0); }, 0);
-      // v2026110411：损耗保留角分——旧版 Math.round 让 55.5 显示成 56，行金额与合计对不上
       const _loss = _round2(Number(w.loss) || 0);
       _npShown += -_loss;
       _npExact += -_loss;
+      // 无订单售后沿用旧标记「无订单售后」；关联订单售后标记为「订单售后损耗」，订单号列显示关联单号
+      const _legType = w.walkin ? '无订单售后' : '订单售后损耗';
+      const _orderCell = w.walkin ? (w.id || ('无订单售后-' + (wi+1))) : (w.orderId || w.id);
       rows.push([
-        (w.id || ('无订单售后-' + (wi+1))), '无订单售后', '', w.customerName || '', w.phone || '', '', w.salesName || '',
+        _orderCell, _legType, '', w.customerName || '', w.phone || '', '', w.salesName || '',
         _names, _qty, '', '', '', '', '', _loss, -_loss, '', (fmtExportDateTime(w.createdAt) || w.date || ''), ''
       ]);
     });
@@ -15726,7 +15798,7 @@ function exportOrders(){
   a.click();
   // 延迟清理，确保浏览器异步读取 blob 完成后再撤销，避免下载被中断
   setTimeout(function(){ try{ document.body.removeChild(a); }catch(e){} URL.revokeObjectURL(url); }, 1500);
-  showToast('订单已按商品逐行导出：损耗随商品、售后损耗随订单','success');
+  showToast('订单已按商品逐行导出：商品损耗随商品、售后损耗按提交日独立成行','success');
 }
 
 // 清除订单导出筛选（时间 + 负责人，v2026101104 同批：一并清掉符合"清除"直觉）
@@ -15837,7 +15909,9 @@ function exportScheduleOrders(){
   if(currentUser.role !== 'admin'){ showToast('仅管理员可导出','error'); return; }
   var isAdmin = currentUser.role === 'admin';
   var deletedIds = (DB.get('_deletedOrderIds') || []);
-  var allDoorOrders = DB.get('orders').filter(function(o){ return o.type === 'door' && deletedIds.indexOf(o.id) < 0 && !isOrderDeleted(o); });
+  // v2026121103：上门单利润按「完成」归属——未完成门单不计利润，导出也只含已完成单，
+  // 确保导出与利润报表口径一致（排除未完成单，不受当前状态 tab 影响）
+  var allDoorOrders = DB.get('orders').filter(function(o){ return o.type === 'door' && o.status === 'completed' && deletedIds.indexOf(o.id) < 0 && !isOrderDeleted(o); });
   if(!isAdmin) allDoorOrders = allDoorOrders.filter(function(o){ return o.salesId === currentUser.id; });
   var statusKey = window._scheduleStatus || '';
   var schKeyword = window._scheduleFilter || '';
@@ -15859,9 +15933,8 @@ function exportScheduleOrders(){
   // 与 exportOrders 保持一致——完成才计入对应月份，避免 7月提交、8月完成的单被算进 7月。
   var completionKeyOf = function(o){ return o.completedAt || o.completed_at || o.completionDate || o.completion_date || o.orderDate || o.order_date || doorDateOf(o); };
   var filtered = allDoorOrders;
-  if(statusKey && doorStatusMap[statusKey]){
-    filtered = filtered.filter(function(o){ return doorStatusMap[statusKey].indexOf(o.status) >= 0; });
-  }
+  // v2026121103：导出固定只含已完成单（见 allDoorOrders），不再按状态 tab 过滤，
+  // 否则在「待上门/已下单」tab 导出会得空，与「排除未完成单」诉求冲突
   if(schKeyword){
     // v2026121006：与列表筛选同口径（含订单号 / 销售备注 / 管理员备注）
     filtered = filtered.filter(function(o){ return _orderMatchKeyword(o, schKeyword); });
@@ -15873,7 +15946,9 @@ function exportScheduleOrders(){
     filtered = filtered.filter(function(o){ return bjDateKey(completionKeyOf(o)) <= schDateEnd; });
   }
 
-  if(!filtered.length){ showToast('当前筛选无上门订单可导出','error'); return; }
+    // v2026121104：区间内无已完成上门单、但有售后损耗提交时，仍要导出这些损耗独立行
+  var _schLossRows = ((schDateStart || schDateEnd) && typeof _lossBySubmitDay === 'function') ? _lossBySubmitDay(schDateStart, schDateEnd, '', '') : [];
+  if(!filtered.length && !_schLossRows.length){ showToast('当前筛选无上门订单可导出','error'); return; }
 
   var products = DB.get('products');
   var statusLabel = { pending:'待下单', confirmed:'已下单', completed:'已完成',  shipped:'已下单' };
@@ -15884,8 +15959,12 @@ function exportScheduleOrders(){
   // v2026101901：导出新增「运费」列 + 利润改为「净利润(扣运费)」（首行承担整单运费）
   var header = ['订单号','状态','客户','电话','地址','下单人','商品名称','数量','单价','小计','总金额','成本','损耗','售后损耗','利润','净利润(扣运费)','运费','上门日期','创建时间','完成时间'];
   var rows = [];
+  // v2026121102：发生制——订单行不再扣售后损耗，损耗改到表尾按「提交日」独立成行（同主订单导出）
+  // 净利尾差校准：逐行 _round2 会累计几分尾差，末行吸收保证「列合计 == 报表总利润」
+  var _npShown = 0, _npExact = 0;
   filtered.forEach(function(o){
-    var afterSaleLoss = orderAfterSaleLoss(o);
+    // 状态列保留"(含售后)"标记，提示该单历史有关联售后（金额见表尾独立行）
+    var _statusCell = (statusLabel[o.status]||o.status) + (orderHasAfterSale(o) ? '(含售后)' : '');
     // v2026101901：整单运费（freights 表按订单聚合）
     var _fr = getOrderFreightSum(o.id);
     var _frTotal = _fr.freight + _fr.loss;
@@ -15899,22 +15978,20 @@ function exportScheduleOrders(){
       // 成本带角分时列合计会与报表总利润差几角~几十元。
       var costExact = effectiveItemCost(o, it) * qty;
       var wasteExact = Number(it.waste) || 0;
-      var isLastRow = idx === items.length - 1;
-      // v2026110410：售后损耗按「分」精确分摊，末行吸收余数（同 exportOrders，防逐行 round2 尾差）
-      var _asCents = Math.round(afterSaleLoss * 100);
-      var _perCents = items.length > 0 ? Math.floor(_asCents / items.length) : 0;
-      var lossExact = (isLastRow ? (_asCents - _perCents * (items.length - 1)) : _perCents) / 100;
-      var itemProfitExact = price * qty - costExact - wasteExact - lossExact;
+      // v2026121102：订单行只算商品毛利 - 商品损耗 - 运费（不含售后损耗；损耗见表尾按提交日独立行）
+      var itemProfitExact = price * qty - costExact - wasteExact;
       var itemProfit = _round2(itemProfitExact);
       var itemCost = Math.round(costExact);
       var itemWaste = Math.round(wasteExact);
-      // v2026101901：首行承担整单运费，使「净利润(扣运费)」列合计 = 商品总利润 - 整单运费
+      // v2026101901：首行承担整单运费
       var netProfit = _round2(itemProfitExact - (idx === 0 ? _frTotal : 0));
+      _npShown += netProfit;
+      _npExact += itemProfitExact - (idx === 0 ? _frTotal : 0);
       var freightCell = (idx === 0) ? _round2(_frTotal) : '';
-      // v2026110411：保留角分（同 exportOrders）
-      var showAfterSaleLoss = (idx === 0) ? _round2(afterSaleLoss) : '';
+      // v2026121102：售后损耗已改到表尾按提交日独立成行，订单行此列留空
+      var showAfterSaleLoss = '';
       rows.push([
-        o.id, statusLabel[o.status]||o.status,
+        o.id, _statusCell,
         o.customerName||'', o.phone||'', address, o.salesName||'',
         it.name||'', qty, Math.round(price), Math.round(price*qty),
         Math.round(o.total||0), itemCost, itemWaste, showAfterSaleLoss, itemProfit, netProfit, freightCell,
@@ -15922,6 +15999,29 @@ function exportScheduleOrders(){
       ]);
     });
   });
+  // v2026121102：发生制——表尾按「提交日」列出本时段全部售后损耗（含各类型订单 + 无订单），同主订单导出
+  if(schDateStart || schDateEnd){
+    var _lossRows = _schLossRows; // v2026121104：复用预计算的损耗行
+    _lossRows.forEach(function(w, wi){
+      var _names = (w.items && w.items.length) ? w.items.map(function(it){ return it.name || '-'; }).join(' / ') : '售后损耗（未填商品）';
+      var _qty = (w.items || []).reduce(function(s,it){ return s + (Number(it.qty)||0); }, 0);
+      var _loss = _round2(Number(w.loss) || 0);
+      _npShown += -_loss;
+      _npExact += -_loss;
+      var _legType = w.walkin ? '无订单售后' : '订单售后损耗';
+      var _orderCell = w.walkin ? (w.id || ('无订单售后-' + (wi+1))) : (w.orderId || w.id);
+      rows.push([
+        _orderCell, _legType, w.customerName || '', w.phone || '', '', w.salesName || '',
+        _names, _qty, '', '', '', '', '', _loss, '', -_loss, '', '', (fmtExportDateTime(w.createdAt) || w.date || ''), ''
+      ]);
+    });
+  }
+  // 末行吸收逐行 round2 累计尾差，保证「净利润(扣运费)列合计 == 报表总利润」
+  var _npDelta = _round2(_npExact - _npShown);
+  if(_npDelta && rows.length){
+    var _last = rows[rows.length - 1];
+    _last[15] = _round2((Number(_last[15]) || 0) + _npDelta);
+  }
   var csv = [header].concat(rows).map(function(r){ return r.map(escapeCell).join(','); }).join('\r\n');
   var blob = new Blob(['\ufeff'+csv], { type:'text/csv;charset=utf-8;' });
   var url = URL.createObjectURL(blob);
@@ -15932,7 +16032,7 @@ function exportScheduleOrders(){
   document.body.appendChild(a);
   a.click();
   setTimeout(function(){ try{ document.body.removeChild(a); }catch(e){} URL.revokeObjectURL(url); }, 1500);
-  showToast('上门订单已导出','success');
+  showToast('上门订单已导出：商品损耗随商品、售后损耗按提交日独立成行','success');
 }
 
 // 导出留仓订单（与 renderWarehouse 使用相同的数据源与筛选逻辑）
@@ -15940,24 +16040,17 @@ function exportWarehouseOrders(){
   if(currentUser.role !== 'admin'){ showToast('仅管理员可导出','error'); return; }
   var isAdmin = currentUser.role === 'admin';
   var deletedIds = (DB.get('_deletedOrderIds') || []);
-  var orders = DB.get('orders').filter(function(o){ return o.type === 'warehouse' && deletedIds.indexOf(o.id) < 0 && !isOrderDeleted(o); });
+  // v2026121107：留仓单利润按「完成」归属——固定只导已完成单（对齐上门 1103），
+  // 不再按状态 tab 过滤，确保「其他任何状态不算」在无日期范围导出时也成立
+  var orders = DB.get('orders').filter(function(o){ return o.type === 'warehouse' && o.status === 'completed' && deletedIds.indexOf(o.id) < 0 && !isOrderDeleted(o); });
   if(!isAdmin) orders = orders.filter(function(o){ return o.salesId === currentUser.id; });
-  var statusKey = window._warehouseStatus || '';
   var keyword = window._warehouseFilter || '';
   var whDateStart = window._whDateStart || '';
   var whDateEnd = window._whDateEnd || '';
 
-  var statusMap = {
-    'pending': ['pending'],
-    'confirmed': ['confirmed','shipped'],
-    'feedback': ['feedback'],
-    'completed': ['completed','feedback_done']
-  };
-
   var filtered = orders;
-  if(statusKey && statusMap[statusKey]){
-    filtered = filtered.filter(function(o){ return statusMap[statusKey].indexOf(o.status) >= 0; });
-  }
+  // v2026121107：导出固定只含已完成单（见 orders 过滤），不再按状态 tab 过滤；
+  // 否则在「待下单/已下单/待反馈」tab 导出会得空或混入未完成单，与「排除未完成单」诉求冲突
   if(keyword){
     // v2026121006：与列表筛选同口径，避免「列表能看到、导出却漏单」
     filtered = filtered.filter(function(o){ return _orderMatchKeyword(o, keyword); });
@@ -15970,7 +16063,9 @@ function exportWarehouseOrders(){
     filtered = filtered.filter(function(o){ var d = getProfitDate(o); return d && d <= whDateEnd; });
   }
 
-  if(!filtered.length){ showToast('当前筛选无留仓订单可导出','error'); return; }
+    // v2026121104：区间内无留仓单、但有售后损耗提交时，仍要导出这些损耗独立行
+  var _whLossRows = ((whDateStart || whDateEnd) && typeof _lossBySubmitDay === 'function') ? _lossBySubmitDay(whDateStart, whDateEnd, '', '') : [];
+  if(!filtered.length && !_whLossRows.length){ showToast('当前筛选无留仓订单可导出','error'); return; }
 
   var products = DB.get('products');
   var statusLabel = { pending:'待下单', confirmed:'已下单', feedback:'待反馈', feedback_done:'已完成', completed:'已完成',  shipped:'已下单' };
@@ -15983,8 +16078,11 @@ function exportWarehouseOrders(){
     ? ['订单号','状态','客户','电话','地址','下单人','商品名称','数量','单价','小计','总金额','成本','损耗','售后损耗','利润','净利润(扣运费)','运费','订单日期','创建时间','完成时间']
     : ['订单号','状态','客户','电话','地址','下单人','商品名称','数量','单价','小计','总金额','净利润(扣运费)','运费','订单日期','创建时间','完成时间'];
   var rows = [];
+  // v2026121102：发生制——订单行不再扣售后损耗，损耗改到表尾按「提交日」独立成行（同主订单导出）
+  var _npShown = 0, _npExact = 0;
   filtered.forEach(function(o){
-    var afterSaleLoss = orderAfterSaleLoss(o);
+    // 状态列保留"(含售后)"标记（金额见表尾独立行）
+    var _statusCell = (statusLabel[o.status]||o.status) + (orderHasAfterSale(o) ? '(含售后)' : '');
     // v2026101901：整单运费（freights 表按订单聚合）
     var _fr = getOrderFreightSum(o.id);
     var _frTotal = _fr.freight + _fr.loss;
@@ -15998,22 +16096,20 @@ function exportWarehouseOrders(){
       // 成本带角分时列合计会与报表总利润差几角~几十元。
       var costExact = effectiveItemCost(o, it) * qty;
       var wasteExact = Number(it.waste) || 0;
-      var isLastRow = idx === items.length - 1;
-      // v2026110410：售后损耗按「分」精确分摊，末行吸收余数（同 exportOrders，防逐行 round2 尾差）
-      var _asCents = Math.round(afterSaleLoss * 100);
-      var _perCents = items.length > 0 ? Math.floor(_asCents / items.length) : 0;
-      var lossExact = (isLastRow ? (_asCents - _perCents * (items.length - 1)) : _perCents) / 100;
-      var itemProfitExact = price * qty - costExact - wasteExact - lossExact;
+      // v2026121102：订单行只算商品毛利 - 商品损耗 - 运费（不含售后损耗；损耗见表尾按提交日独立行）
+      var itemProfitExact = price * qty - costExact - wasteExact;
       var itemProfit = _round2(itemProfitExact);
       var itemCost = Math.round(costExact);
       var itemWaste = Math.round(wasteExact);
-      // v2026101901：首行承担整单运费，使「净利润(扣运费)」列合计 = 商品总利润 - 整单运费
+      // v2026101901：首行承担整单运费
       var netProfit = _round2(itemProfitExact - (idx === 0 ? _frTotal : 0));
+      _npShown += netProfit;
+      _npExact += itemProfitExact - (idx === 0 ? _frTotal : 0);
       var freightCell = (idx === 0) ? _round2(_frTotal) : '';
-      // v2026110411：保留角分（同 exportOrders）
-      var showAfterSaleLoss = (idx === 0) ? _round2(afterSaleLoss) : '';
+      // v2026121102：售后损耗已改到表尾按提交日独立成行，订单行此列留空
+      var showAfterSaleLoss = '';
       var baseRow = [
-        o.id, statusLabel[o.status]||o.status,
+        o.id, _statusCell,
         o.customerName||'', o.phone||'', address, o.salesName||'',
         it.name||'', qty, Math.round(price), Math.round(price*qty),
         Math.round(o.total||0)
@@ -16024,6 +16120,32 @@ function exportWarehouseOrders(){
       rows.push(baseRow);
     });
   });
+  // v2026121102：发生制——表尾按「提交日」列出本时段全部售后损耗（含各类型订单 + 无订单），同主订单导出
+  if(whDateStart || whDateEnd){
+    var _lossRows = _whLossRows; // v2026121104：复用预计算的损耗行
+    _lossRows.forEach(function(w, wi){
+      var _names = (w.items && w.items.length) ? w.items.map(function(it){ return it.name || '-'; }).join(' / ') : '售后损耗（未填商品）';
+      var _qty = (w.items || []).reduce(function(s,it){ return s + (Number(it.qty)||0); }, 0);
+      var _loss = _round2(Number(w.loss) || 0);
+      _npShown += -_loss;
+      _npExact += -_loss;
+      var _legType = w.walkin ? '无订单售后' : '订单售后损耗';
+      var _orderCell = w.walkin ? (w.id || ('无订单售后-' + (wi+1))) : (w.orderId || w.id);
+      var _time = (fmtExportDateTime(w.createdAt) || w.date || '');
+      if(isAdmin){
+        rows.push([_orderCell, _legType, w.customerName||'', w.phone||'', '', w.salesName||'', _names, _qty, '', '', '', '', '', _loss, '', -_loss, '', '', _time, '']);
+      } else {
+        rows.push([_orderCell, _legType, w.customerName||'', w.phone||'', '', w.salesName||'', _names, _qty, '', '', '', -_loss, '', '', _time, '']);
+      }
+    });
+  }
+  // 末行吸收逐行 round2 累计尾差（净利润列：admin=15 / 非admin=11）
+  var _npDelta = _round2(_npExact - _npShown);
+  if(_npDelta && rows.length){
+    var _last = rows[rows.length - 1];
+    var _npIdx = isAdmin ? 15 : 11;
+    _last[_npIdx] = _round2((Number(_last[_npIdx]) || 0) + _npDelta);
+  }
   var csv = [header].concat(rows).map(function(r){ return r.map(escapeCell).join(','); }).join('\r\n');
   var blob = new Blob(['\ufeff'+csv], { type:'text/csv;charset=utf-8;' });
   var url = URL.createObjectURL(blob);
@@ -16034,7 +16156,7 @@ function exportWarehouseOrders(){
   document.body.appendChild(a);
   a.click();
   setTimeout(function(){ try{ document.body.removeChild(a); }catch(e){} URL.revokeObjectURL(url); }, 1500);
-  showToast('留仓订单已导出','success');
+  showToast('留仓订单已导出：商品损耗随商品、售后损耗按提交日独立成行','success');
 }
 
 /* ============ 商品列表 ============ */
@@ -18149,6 +18271,24 @@ function _outQtyAlreadyDone(orderId, productId){
     return sum;
   }catch(e){ return 0; }
 }
+// v2026121110：按「订单+商品+仓」的流水净出库量（与 _outQtyAlreadyDone 同口径，但限定仓库）。
+// 上门联动在无 _stockLinked 时据此判断「该仓是否已扣够」，避免别仓同商品流水被误算进来（按仓隔离原则，
+// 与 v2026121109 他仓净额冲销、restoreStockForOrder 的按仓分组一致）。
+function _outQtyDoneInWh(orderId, productId, warehouse){
+  try{
+    const logs = DB.get('stock_logs') || [];
+    const wh = warehouse || '本仓';
+    let sum = 0;
+    for(let i=0;i<logs.length;i++){
+      const l = logs[i];
+      if(!l || l.relId !== orderId || l.productId !== productId) continue;
+      if((l.warehouse || '本仓') !== wh) continue;
+      if(l.type === 'outbound' || l.type === 'outbound_other') sum += Math.abs(Number(l.delta) || 0);
+      else if(l.type === 'outbound_reverse' || l.type === 'outbound_other_reverse') sum -= Math.abs(Number(l.delta) || 0);
+    }
+    return sum;
+  }catch(e){ return 0; }
+}
 // 某订单/商品/仓库下已写过的冲销量（幂等：重复回退不重复返还）
 function _reverseQtyDone(orderId, productId, warehouse, revType){
   const logs = DB.get('stock_logs') || [];
@@ -19962,12 +20102,16 @@ function openStockWhDetail(wh){
   const directQty = logs.reduce(function(s,l){ const d = Number(l.delta)||0; return s + (l.type === 'outbound_other' && d < 0 ? -d : 0); }, 0);
   const title = isDef ? '🏠 系统默认仓（本仓）' : '🏷️ 他仓 · ' + escapeHtml(whName);
 
+  // v2026121108：他仓商品支持盘库编辑数量（管理员/操作员）。本仓已在「商品」页有盘库按钮，此处不重复。
+  const canCount = !isDef && (currentUser.role === 'admin' || currentUser.role === 'operator') && !_isStockLedgerBlocked();
   const prodRows = rows.map(function(r){
     const color = r.qty < 0 ? 'var(--danger)' : 'inherit';
     return '<tr><td>'+escapeHtml(r.name)+'</td><td>'+escapeHtml(r.category)+'</td>'
       + '<td style="text-align:right;font-weight:600;color:'+color+'">'+r.qty+'</td>'
       + '<td style="text-align:right">'+money(r.cost)+'</td>'
-      + '<td style="text-align:right">'+money(r.amount)+'</td></tr>';
+      + '<td style="text-align:right">'+money(r.amount)+'</td>'
+      + (canCount ? '<td style="text-align:right"><button class="btn-link" onclick="openWhStockTake(\''+escapeJsStr(r.id)+'\',\''+escapeJsStr(whName)+'\')" title="盘库：把该商品在 '+escAttr(whName)+' 仓的数量改为实盘数，保存后该仓金额同步变化">编辑数量</button></td>' : '')
+      + '</tr>';
   }).join('');
   const MAX_LOG = 100;
   const logRows = logs.slice(0, MAX_LOG).map(function(l){
@@ -19997,10 +20141,10 @@ function openStockWhDetail(wh){
             <div class="kpi-card"><div class="kpi-value" style="color:#b45309">${directQty}</div><div class="kpi-label">直发留痕(件,不扣库存)</div></div>
             <div class="kpi-card"><div class="kpi-value">${logs.length}</div><div class="kpi-label">流水条数</div></div>
           </div>
-          <div style="font-size:13px;font-weight:600;margin:6px 0 8px">该仓现有商品（库存 / 成本 / 金额）</div>
+          <div style="font-size:13px;font-weight:600;margin:6px 0 8px">该仓现有商品（库存 / 成本 / 金额）${canCount?' · 可点「编辑数量」盘库':''}</div>
           <div class="table-wrap"><table class="data-table">
-            <thead><tr><th>商品</th><th>分类</th><th style="text-align:right">库存</th><th style="text-align:right">采购成本</th><th style="text-align:right">金额</th></tr></thead>
-            <tbody>${prodRows || '<tr><td colspan="5" style="text-align:center;color:var(--text-muted)">该仓暂无库存商品</td></tr>'}</tbody>
+            <thead><tr><th>商品</th><th>分类</th><th style="text-align:right">库存</th><th style="text-align:right">采购成本</th><th style="text-align:right">金额</th>${canCount?'<th style="text-align:right">盘库</th>':''}</tr></thead>
+            <tbody>${prodRows || '<tr><td colspan="${canCount?6:5}" style="text-align:center;color:var(--text-muted)">该仓暂无库存商品</td></tr>'}</tbody>
           </table></div>
           <div style="font-size:13px;font-weight:600;margin:16px 0 8px">该仓出入库流水（仅 ${escapeHtml(whName)}）</div>
           <div class="table-wrap"><table class="data-table">
@@ -20017,6 +20161,76 @@ function openStockWhDetail(wh){
       </div>
     </div>`;
   document.getElementById('modalContainer').innerHTML = modalHtml;
+}
+// ============ v2026121108：他仓商品盘库编辑数量 ============
+// 只改「该商品在该他仓」的 warehouseStock[wh]，不动本仓 stockQty 与其它他仓；写 count 流水留痕。
+// 保存后重渲染台账 KPI/胶囊与仓库明细弹窗，让「该仓金额」「他仓金额合计」按新数量即时变化
+//（computeWarehouseStockValue 本就实时读 DB，无需改金额口径）。
+function openWhStockTake(productId, wh){
+  if(currentUser.role !== 'admin' && currentUser.role !== 'operator'){ showToast('仅管理员/操作员可盘库','error'); return; }
+  if(_isStockLedgerBlocked()){ showToast('账号 ' + (currentUser.username || currentUser.name) + ' 无权盘库', 'error'); return; }
+  const whName = _stockWhKey(wh);
+  if(whName === '本仓'){ showToast('本仓请在「商品」页使用盘库','error'); return; }
+  const p = (DB.get('products') || []).filter(Boolean).find(function(x){ return x.id === productId; });
+  if(!p){ showToast('商品不存在','error'); return; }
+  const cur = getWhStock(p, whName);
+  const cost = Number(p.cost) || 0;
+  const whAmount = computeWarehouseStockValue((DB.get('products') || []).filter(Boolean), whName);
+  const _jsId = escapeJsStr(productId), _jsWh = escapeJsStr(whName);
+  const modalHtml = `
+    <div class="modal-mask" onclick="if(event.target===this)closeModal()">
+      <div class="modal">
+        <div class="modal-header"><h3>📋 盘库改数量 · ${escAttr(whName)} / ${escAttr(p.name || '')}</h3><button class="modal-close" onclick="closeModal()">×</button></div>
+        <div class="modal-body">
+          <div style="font-size:13px;color:var(--text-muted);margin-bottom:10px">当前「${escapeHtml(whName)}」仓该商品库存：<b>${cur}</b>（本仓与其它他仓不受影响）。填入实盘数量保存后将<b>覆盖该仓数量</b>并生成「盘点」流水，该仓金额、他仓金额合计会随数量同步变化。</div>
+          <div class="form-group"><label class="form-label">实盘数量</label><input type="number" class="form-control" id="whStockTakeQty" value="${cur}" step="1" min="0" oninput="updateWhStockTakePreview()"></div>
+          <div style="font-size:13px;color:var(--text-muted)">保存后该仓金额：<b id="whStockTakePreview">${money(whAmount)}</b>（采购成本 ${money(cost)}/件）</div>
+        </div>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" onclick="openStockWhDetail('${_jsWh}')">取消</button>
+          <button class="btn btn-primary" onclick="saveWhStockTake('${_jsId}','${_jsWh}')">保存盘库</button>
+        </div>
+      </div>
+    </div>`;
+  document.getElementById('modalContainer').innerHTML = modalHtml;
+  window._whTake = { before: cur, cost: cost, whAmount: whAmount, wh: whName };
+}
+// 输入实盘数时实时预览该仓金额：其它商品贡献不变，只换本商品的数量 × 成本
+function updateWhStockTakePreview(){
+  const el = document.getElementById('whStockTakeQty');
+  const out = document.getElementById('whStockTakePreview');
+  const st = window._whTake;
+  if(!el || !out || !st) return;
+  const n = parseInt(el.value, 10);
+  const real = (isNaN(n) || n < 0) ? st.before : n;
+  out.textContent = money(_round2(st.whAmount - st.before * st.cost + real * st.cost));
+}
+async function saveWhStockTake(productId, wh){
+  if(currentUser.role !== 'admin' && currentUser.role !== 'operator'){ showToast('仅管理员/操作员可盘库','error'); return; }
+  if(_isStockLedgerBlocked()){ showToast('账号 ' + (currentUser.username || currentUser.name) + ' 无权盘库', 'error'); return; }
+  const whName = _stockWhKey(wh);
+  if(whName === '本仓'){ showToast('本仓请在「商品」页使用盘库','error'); return; }
+  const el = document.getElementById('whStockTakeQty');
+  const real = parseInt(el ? el.value : '', 10);
+  if(isNaN(real) || real < 0){ showToast('请输入有效实盘数量','error'); return; }
+  const p = (DB.get('products') || []).filter(Boolean).find(function(x){ return x.id === productId; });
+  if(!p){ showToast('商品不存在','error'); return; }
+  const before = getWhStock(p, whName);
+  if(real === before){ closeModal(); showToast('数量未变化，无需盘库'); return; }
+  closeModal();
+  const r = await applyStockChange({ productId: productId, delta: real - before, type:'count',
+    warehouse: whName, remark:'他仓盘库 · '+whName+'（实盘 '+real+'）' });
+  if(!r.ok){ showToast('盘库失败：'+r.err, 'error', 4000); return; }
+  // 台账重渲染 → KPI「他仓金额合计」与各他仓胶囊金额按新数量重算；随后恢复原筛选值
+  const _f = {};
+  ['ledgerProduct','ledgerType','ledgerDate'].forEach(function(id){ const e = document.getElementById(id); _f[id] = e ? e.value : ''; });
+  const _whVal = document.getElementById('ledgerWarehouse') ? document.getElementById('ledgerWarehouse').value : '';
+  try{ renderStockLedger(); }catch(e){ console.warn('盘库后台账刷新失败', e); }
+  ['ledgerProduct','ledgerType','ledgerDate'].forEach(function(id){ const e = document.getElementById(id); if(e) e.value = _f[id] || ''; });
+  try{ setLedgerWhValue(_whVal); filterStockLedger(); }catch(e){ console.warn('盘库后筛选恢复失败', e); }
+  // 明细弹窗重新打开 → 「该仓金额」「当前库存」「现有商品」全部刷新
+  try{ openStockWhDetail(whName); }catch(e){ console.warn('盘库后明细刷新失败', e); }
+  showToast('✓ 已盘库（'+whName+'）：'+before+' → '+real+'，该仓金额已按新数量更新', 'success', 3500);
 }
 // v2026110612：台账「仓库」检索式下拉（复用采购弹窗 po-wh-box 结构，但候选来自台账
 // stockWhOptions——含只在流水里出现过的仓，故不能用采购弹窗的 _whOptions）。
@@ -20940,17 +21154,26 @@ function _crossPeriodLossList(startD, endD, salesIdFilter){
 // 方案A（v2026101105）：本期提交的售后损耗（按售后提交日归集，纯展示，不进利润计算）
 // 与 _crossPeriodLossList 同源（都读 a.loss 与 _asCreatedDateStr），但显示本期发生且有损耗的全部工单
 // （含原订单利润日也在本期的），用于利润报表顶部「本期提交售后损耗」卡片，补齐管理视角的缺口。
-function _periodSubmittedLossList(startD, endD, salesIdFilter){
+function _periodSubmittedLossList(startD, endD, salesIdFilter, productKw){
   var out = [];
-  if(!startD || !endD) return out;
+  // v2026121107：单边日期保护——只填起/止一端时补成开放边界，
+  // 避免「订单按单边过滤有数据、售后损耗却全丢」的两端不一致（订单侧本就单边生效）。
+  startD = startD || '0000-01-01';
+  endD   = endD   || '9999-12-31';
   var all = DB.get('aftersales') || [];
+  var kw = String(productKw || '').trim().toLowerCase();
   (Array.isArray(all) ? all : []).forEach(function(a){
     if(!a || a._deleted) return;
-    var loss = Number(a.loss) || 0;
+    // v2026121101：损耗用 _asRecordLoss（含 items[]._lossSync 回退），与 orderAfterSaleLoss 同口径，
+    // 避免云端顶层 loss 丢失时按提交日归属的金额与订单侧不一致。
+    var loss = _asRecordLoss(a);
     if(!(loss > 0)) return;
     var d = _asCreatedDateStr(a);
     if(!d || d < startD || d > endD) return;
     if(salesIdFilter && a.salesId && a.salesId !== salesIdFilter) return;
+    var its = Array.isArray(a.items) ? a.items : [];
+    its = its.filter(function(it){ return it && !(it._delSync && it._delSync.d); });
+    if(kw && !its.some(function(it){ return String((it && it.name) || '').toLowerCase().indexOf(kw) >= 0; })) return;
     out.push({
       id: a.id,
       date: d,
@@ -20960,9 +21183,65 @@ function _periodSubmittedLossList(startD, endD, salesIdFilter){
       salesId: a.salesId || '',
       salesName: _asOwnerName(a) || '-',
       reason: a.reason || '',
-      items: Array.isArray(a.items) ? a.items : [],
+      items: its,
       loss: loss
     });
+  });
+  return out;
+}
+
+// v2026121101：发生制售后损耗清单（利润报表 / 订单导出 / 首页看板统一口径）
+// 规则：
+//   ① 有售后工单的损耗：一律按售后「提交日」归属（含关联订单 + 无订单散客）；
+//   ② 无售后工单、仅订单快照 afterSaleLoss 的历史老单：没有提交日可依，
+//      回退到订单利润归属日 getProfitDate，保证历史损耗不丢、口径不重复。
+// 每行：{ id, date, orderId, customerName, salesId, salesName, items, loss, walkin, _snapOnly }
+function _lossBySubmitDay(startD, endD, salesIdFilter, productKw){
+  // v2026121107：与 _periodSubmittedLossList 同边界归一，快照回退段也用同一对边界
+  var _s = startD || '0000-01-01';
+  var _e = endD   || '9999-12-31';
+  var out = _periodSubmittedLossList(_s, _e, salesIdFilter, productKw);
+  // 关联订单售后若销售为空，补订单销售，保证按销售维度归属不丢
+  var orders = DB.get('orders') || [];
+  var oMap = {};
+  (Array.isArray(orders) ? orders : []).forEach(function(o){ if(o && o.id) oMap[o.id] = o; });
+  out.forEach(function(r){
+    if(r.walkin == null) r.walkin = !r.orderId;   // _periodSubmittedLossList 不带此字段，在此补齐
+    if(r.orderId && !r.salesId && oMap[r.orderId]){
+      r.salesId = oMap[r.orderId].salesId || '';
+      if(!r.salesName) r.salesName = oMap[r.orderId].salesName || '';
+      if(!r.customerName || r.customerName === '-') r.customerName = oMap[r.orderId].customerName || '-';
+    }
+  });
+  // v2026121106：销售过滤「补齐 salesId 之后」再统一校一次。
+  // _periodSubmittedLossList 里 salesId 为空的工单会被放行（条件 a.salesId && ...），补齐后
+  // 若实际归属另一位销售，按该销售筛选时会把别人的损耗串进来。这里剔除「已补齐且不符」的行；
+  // salesId 仍为空的行（无订单散客/无法补齐）保持原行为不动，避免误伤。
+  if(salesIdFilter){
+    out = out.filter(function(r){ return !r.salesId || r.salesId === salesIdFilter; });
+  }
+  // 补：有损耗快照但售后表无有效工单的订单（无提交日 → 回退订单归属日）
+  var covered = {};
+  (DB.get('aftersales') || []).forEach(function(a){ if(a && !a._deleted && a.orderId) covered[a.orderId] = true; });
+  // v2026121106：与报表/导出的「三判」一致——再排除全局删除名单 _deletedOrderIds
+  var _lossDelIds = (DB.get('_deletedOrderIds') || []);
+  (Array.isArray(orders) ? orders : []).forEach(function(o){
+    if(!o || o._deleted) return;
+    if(_lossDelIds.indexOf(o.id) >= 0) return;
+    if(typeof isOrderDeleted === 'function' && isOrderDeleted(o)) return;
+    var snap = Number(o.afterSaleLoss) || 0;
+    if(!(snap > 0)) return;
+    if(covered[o.id]) return;
+    var pd = getProfitDate(o);
+    if(!pd || pd < _s || pd > _e) return;
+    if(salesIdFilter && o.salesId !== salesIdFilter) return;
+    if(productKw){
+      var kw = String(productKw).toLowerCase();
+      if(!(o.items||[]).some(function(it){ return String((it&&it.name)||'').toLowerCase().indexOf(kw) >= 0; })) return;
+    }
+    out.push({ id:o.id, date:pd, orderId:o.id, customerName:o.customerName||'-',
+      salesId:o.salesId||'', salesName:o.salesName||'-', items:(o.items||[]),
+      loss:snap, walkin:false, _snapOnly:true });
   });
   return out;
 }
@@ -22619,7 +22898,7 @@ async function renderSchedule(){
   html += '<input type="date" class="df-input" value="'+schDateEnd+'" onchange="window._scheduleDateEnd=this.value;renderSchedule()">';
   html += '<button class="df-clear" onclick="window._scheduleDateStart=\'\';window._scheduleDateEnd=\'\';renderSchedule()">清除</button>';
   // 口径提示：列表按「上门日期」，导出按「完成时间」归属，两者单数可能不同
-  html += '<span style="flex:0 0 100%;font-size:11px;color:var(--text-muted);line-height:1.5" title="列表按「上门日期」筛选；导出按「完成时间」归属月份（现场上门日与系统标记完成日可能不同，跨月时会算到下个月），未完成的单按上门日期兜底。">ⓘ 列表按上门日期；导出按完成时间归属（未完成的单按上门日期兜底）</span>';
+  html += '<span style="flex:0 0 100%;font-size:11px;color:var(--text-muted);line-height:1.5" title="列表按「上门日期」筛选；导出按「完成时间」归属月份（现场上门日与系统标记完成日可能不同，跨月时会算到下个月），未完成单不计利润也不导出。">ⓘ 列表按上门日期；导出仅含已完成单、按完成时间归属</span>';
   html += '</div>';
   // 检索栏
   html += '<div class="admin-tab-bar"><div class="search-box"><span class="search-icon">🔍</span><input type="text" id="scheduleSearchInput" placeholder="搜索订单号/客户/电话/商品" value="'+escAttr(schKeyword)+'" oninput="window._scheduleFilter=this.value;if(!window._orderSearchComposing)_debouncedSearchRender(\'renderSchedule\',\'scheduleSearchInput\')" oncompositionstart="window._orderSearchComposing=true" oncompositionend="window._orderSearchComposing=false;window._scheduleFilter=this.value;_debouncedSearchRender(\'renderSchedule\',\'scheduleSearchInput\',0)"></div></div>';
@@ -23651,7 +23930,9 @@ function renderProfitReport(){
   ` : '';
 
   // 方案A（v2026101105）：本期提交的售后损耗（按售后提交日归集，纯展示，不进利润计算）
-  var submittedLossRows = _periodSubmittedLossList(startD, endD, isAdmin ? window._prSalesId : currentUser.id);
+  var submittedLossRows = _periodSubmittedLossList(startD, endD, isAdmin ? window._prSalesId : currentUser.id, window._prProduct);
+  // v2026121101：发生制损耗数据源（有工单按提交日，无工单老单回退订单归属日），供三维度利润扣减统一使用
+  var lossRows = _lossBySubmitDay(startD, endD, isAdmin ? window._prSalesId : currentUser.id, window._prProduct);
   var submittedLossTotal = submittedLossRows.reduce(function(s,r){ return s + r.loss; }, 0);
   var submittedLossBySales = {};
   submittedLossRows.forEach(function(r){ submittedLossBySales[r.salesId] = (submittedLossBySales[r.salesId] || 0) + r.loss; });
@@ -23664,7 +23945,7 @@ function renderProfitReport(){
         ${submittedLossRows.slice(0,8).map(function(r){ return escapeHtml(r.salesName)+' '+money(r.loss)+(r.orderId?('（订单 '+escapeHtml(r.orderId)+'）'):'（无订单）'); }).join('　·　')}
         ${submittedLossRows.length>8 ? '　·　…' : ''}
       </div>
-      <div style="margin-top:6px;color:var(--text-muted);font-size:12px">此金额按售后<b>提交日</b>计入本期，仅作展示；上方「总损耗」仍按订单<b>归属日</b>计算（两种口径不同，不重复计、不进利润与提成）。</div>
+      <div style="margin-top:6px;color:var(--text-muted);font-size:12px">此金额按售后<b>提交日</b>计入本期，已并入上方「总损耗/利润」（发生制）；提成仍按订单归属日的权责制口径单独计算，两条口径互不影响。</div>
     </div>
   ` : '';
 
@@ -23702,11 +23983,11 @@ function renderProfitReport(){
         s.profit += _price * _qty - cost * _qty - _waste;
         s.loss += _waste;
       });
-      s.loss += orderAfterSaleLoss(o);
-      s.profit -= (orderAfterSaleLoss(o));
+      // v2026121101：售后损耗不再按订单归属日扣在订单行，改由下方 lossRows 按「提交日」独立归属
     });
-    // 无订单客户售后损耗：归属到对应销售；该销售本期无订单时也要建行，否则亏损凭空消失
-    walkinLossRows.forEach(function(w){
+    // v2026121101：发生制——全部售后损耗按提交日归属到对应销售（含关联订单 + 无订单 + 快照老单）；
+    // 该销售本期无订单时也要建行，否则亏损凭空消失。
+    lossRows.forEach(function(w){
       if(!salesMap[w.salesId]){
         var wu = users.find(function(u){ return u.id === w.salesId; });
         salesMap[w.salesId] = { name: w.salesName || (wu?wu.name:'-'), orderCount:0, revenue:0, cost:0, loss:0, profit:0, commission:0, orderList:[] };
@@ -23822,23 +24103,11 @@ function renderProfitReport(){
         p.cost += cost * it.qty;
         p.profit += it.price * it.qty - cost * it.qty - (it.waste||0);
       });
-      // 【2026-0826 修复】商品维度按金额占比分摊订单级售后损耗(afterSaleLoss)，
-      // 确保"按商品/按销售员/按日期"三维度总利润严格相等（不重复减、不漏减）
-      var _orderLoss = (orderAfterSaleLoss(o));
-      if(_orderLoss){
-        var _its = (o.items||[]);
-        var _orderRev = _its.reduce(function(s,it){ return s + (it.price*it.qty); }, 0);
-        _its.forEach(function(it){
-          var _key = it.productId || it.name;
-          var _p = productMap[_key];
-          if(!_p) return;
-          var _share = _orderRev > 0 ? (it.price*it.qty)/_orderRev : (_its.length ? 1/_its.length : 0);
-          _p.profit -= _orderLoss * _share;
-        });
-      }
+      // v2026121101：售后损耗不再按订单归属日分摊在订单行，改由下方 lossRows 按「提交日」独立分摊
     });
-    // 无订单客户售后损耗：按售后商品分摊到商品维度（无售价，按数量占比）；商品本期无销售时建行显示负利润
-    walkinLossRows.forEach(function(w){
+    // v2026121101：发生制——全部售后损耗按提交日 + 售后商品分摊到商品维度（无售价，按数量占比）；
+    // 商品本期无销售时建行显示负利润。
+    lossRows.forEach(function(w){
       _splitWalkinLossByItem(w).forEach(function(seg){
         if(!productMap[seg.key]){
           var wprod = products.find(function(p){ return p.id === seg.key; });
@@ -23939,11 +24208,10 @@ function renderProfitReport(){
         d.profit += it.price * it.qty - cost * it.qty - (it.waste||0);
         d.loss += (it.waste||0);
       });
-      d.loss += orderAfterSaleLoss(o);
-      d.profit -= (orderAfterSaleLoss(o));
+      // v2026121101：售后损耗不再按订单归属日扣在订单行，改由下方 lossRows 按「提交日」独立归属
     });
-    // 无订单客户售后损耗：按售后发生日期计入（该日无订单时也要建行，趋势图才不会漏天）
-    walkinLossRows.forEach(function(w){
+    // v2026121101：发生制——全部售后损耗按提交日计入（该日无订单时也要建行，趋势图才不会漏天）
+    lossRows.forEach(function(w){
       if(!dateMap[w.date]) dateMap[w.date] = { date: w.date, orderCount:0, revenue:0, cost:0, loss:0, profit:0, orderList:[] };
       dateMap[w.date].loss += w.loss;
       dateMap[w.date].profit -= w.loss;
@@ -24165,20 +24433,25 @@ function showProfitDrillDown(idx){
   document.getElementById('modalContainer').innerHTML = modalHtml;
 }
 
-// 损耗明细下钻（点击「损耗」列 / 日期趋势「损耗」列）：按订单归属日列出本期损耗
-//   ① 有订单：商品安装损耗(it.waste) 一行一商品；订单售后损耗(orderAfterSaleLoss(o)，实时按售后表) 整单一行
-//   ② 无订单客户售后(walkin)：按售后发生日单独列出，避免"点开空白"
-// 共用收集器：salesId 限定某销售员；dateKey 限定归属日；两者都不传 = 当前筛选范围全部
+// 损耗明细下钻（点击「损耗」列 / 日期趋势「损耗」列）：与报表损耗列同口径（v2026121105）
+//   ① 商品安装损耗(it.waste)：按订单归属日，一行一商品（与报表商品损耗一致）
+//   ② 售后损耗（关联订单 + 无订单 + 快照老单）：统一走 _lossBySubmitDay 按「提交日」归属（发生制）
+// 共用收集器：salesId 限定某销售员；dateKey 限定归属日/提交日；两者都不传 = 当前筛选范围全部
 function _collectLossRows(salesId, dateKey, kw){
   var isAdmin = currentUser.role === 'admin';
   var effSales = isAdmin ? (salesId || window._prSalesId || '') : currentUser.id;
-  var startD = window._prStart, endD = window._prEnd;
+  // v2026121107：单边日期归一（与售后损耗同源边界），避免商品损耗下钻在单边筛选时被全排除
+  var startD = window._prStart || '0000-01-01', endD = window._prEnd || '9999-12-31';
   kw = String(kw || '').toLowerCase();
   var rows = [];
 
   // ① 本期归属订单的损耗：按商品展开（一行一有损耗商品），整单售后损耗单独成行
+  // v2026121106：与报表/导出的「三判」一致——排除软删标记 + 全局删除名单 + isOrderDeleted
+  var _drillDelIds = (DB.get('_deletedOrderIds') || []);
   (DB.get('orders') || []).forEach(function(o){
     if(o._deleted) return;
+    if(_drillDelIds.indexOf(o.id) >= 0) return;
+    if(typeof isOrderDeleted === 'function' && isOrderDeleted(o)) return;
     if(effSales && o.salesId !== effSales) return;
     var pd = getProfitDate(o);
     if(!pd || pd < startD || pd > endD) return;
@@ -24201,19 +24474,23 @@ function _collectLossRows(salesId, dateKey, kw){
         });
       }
     });
-    // 整单售后损耗（afterSaleLoss 是订单级、非单品）：单独成一行，售价/成本不单列
-    var asLoss = orderAfterSaleLoss(o);
-    if(asLoss > 0){
-      rows.push({ date: pd, name: '订单售后损耗（整单）', sale: null, cost: null, loss: asLoss, orderId: o.id, walkin: false });
-    }
   });
 
-  // ② 无订单客户售后损耗（walkin）：按售后发生日计入，必须显示，不能空白
-  _walkinLossList(startD, endD, effSales, window._prProduct).forEach(function(w){
+  // ② 售后损耗（关联订单 + 无订单 + 快照老单）：统一按「提交日」归属，与报表损耗列 lossRows 同源（v2026121105）
+  //    商品关键词下钻时 kw 已是商品名，直接透传给 _lossBySubmitDay 过滤；销售维度透传 effSales。
+  var _drillLoss = (typeof _lossBySubmitDay === 'function') ? _lossBySubmitDay(startD, endD, effSales, kw) : [];
+  _drillLoss.forEach(function(w){
+    if(!w || !(Number(w.loss) > 0)) return;
     if(dateKey && w.date !== dateKey) return;
     var wItems = Array.isArray(w.items) ? w.items : [];
     var names = wItems.map(function(it){ return String((it && it.name) || '').trim(); }).filter(Boolean);
-    rows.push({ date: w.date, name: names.length ? names.join('、') : '无订单客户售后（未填商品）', sale: null, cost: null, loss: Number(w.loss) || 0, orderId: '', walkin: true });
+    var _isWalkin = w.walkin || !w.orderId;
+    rows.push({
+      date: w.date,
+      name: names.length ? names.join('、') : (_isWalkin ? '无订单客户售后（未填商品）' : '订单售后损耗（未填商品）'),
+      sale: null, cost: null, loss: Number(w.loss) || 0,
+      orderId: w.orderId || '', walkin: !!_isWalkin
+    });
   });
 
   rows.sort(function(a,b){ return String(a.date || '').localeCompare(String(b.date || '')); });
@@ -24278,8 +24555,7 @@ function _renderLossModal(titleHtml, rows){
       </table>
     </div>
     <div style="margin-top:10px;font-size:12px;color:var(--text-muted);line-height:1.6">
-      按订单<b>归属日</b>列出本期损耗（含商品安装损耗与订单售后损耗）；无订单客户售后按<b>售后发生日</b>单独列出。损耗合计 ${money(totalLoss)}。<br>
-      本明细按归属日归集，<b>不含跨期提交的售后损耗</b>（详见顶部蓝色卡片「本期提交售后损耗」）。
+      商品安装损耗按订单<b>归属日</b>列出；订单售后损耗与无订单客户售后均按<b>售后提交日</b>列出（发生制）。损耗合计 ${money(totalLoss)}。
     </div>
   `) : '<div style="padding:40px;text-align:center;color:var(--text-muted)">本期该范围内无损耗记录</div>';
 
@@ -24362,8 +24638,7 @@ function showSubmittedLossDrillDown(idx){
       </table>
     </div>
     <div style="margin-top:10px;font-size:12px;color:var(--text-muted);line-height:1.6">
-      本明细按售后<b>提交日</b>归集（与顶部蓝色卡片同口径），仅作展示，<b>不进利润与提成</b>；
-      上方「损耗」列按订单<b>归属日</b>计算，两种口径不同、不重复计。
+      本明细按售后<b>提交日</b>归集，金额已并入利润报表的损耗与利润（发生制）；提成按订单归属日的权责制口径单独计算。
     </div>
   `) : '<div style="padding:40px;text-align:center;color:var(--text-muted)">本期无提交的售后损耗记录</div>';
 
@@ -24441,6 +24716,8 @@ function exportProfitCSV(){
 
   // 无订单客户售后损耗：与页面展示同口径，导出时同样计入（否则导出利润会比页面虚高）
   var walkinLossRows = _walkinLossList(startD, endD, window._prSalesId, window._prProduct);
+  // v2026121101：发生制损耗数据源，与页面报表三维度完全同口径（提交日归属）
+  var lossRows = _lossBySubmitDay(startD, endD, window._prSalesId, window._prProduct);
 
   var csv = '\uFEFF';
 
@@ -24465,10 +24742,10 @@ function exportProfitCSV(){
         s.profit += _price * _qty - cost * _qty - _waste;
         s.loss += _waste;
       });
-      s.loss += orderAfterSaleLoss(o);
-      s.profit -= (orderAfterSaleLoss(o));
+      // v2026121101：售后损耗改由下方 lossRows 按提交日独立归属
     });
-    walkinLossRows.forEach(function(w){
+    // v2026121101：发生制——全部售后损耗按提交日归属到对应销售
+    lossRows.forEach(function(w){
       if(!salesMap[w.salesId]){
         var wu = users.find(function(u){ return u.id === w.salesId; });
         salesMap[w.salesId] = { name: w.salesName || (wu?wu.name:'-'), orderCount:0, revenue:0, cost:0, loss:0, profit:0, commission:0, orderList:[] };
@@ -24511,21 +24788,10 @@ function exportProfitCSV(){
         p.cost += cost * it.qty;
         p.profit += it.price * it.qty - cost * it.qty - (it.waste||0);
       });
-      // 【2026-0826 修复】CSV导出「按商品」维度同样按金额占比分摊订单级售后损耗，与展示一致
-      var _orderLoss = (orderAfterSaleLoss(o));
-      if(_orderLoss){
-        var _its = (o.items||[]);
-        var _orderRev = _its.reduce(function(s,it){ return s + (it.price*it.qty); }, 0);
-        _its.forEach(function(it){
-          var _key = it.productId || it.name;
-          var _p = productMap[_key];
-          if(!_p) return;
-          var _share = _orderRev > 0 ? (it.price*it.qty)/_orderRev : (_its.length ? 1/_its.length : 0);
-          _p.profit -= _orderLoss * _share;
-        });
-      }
+      // v2026121101：售后损耗改由下方 lossRows 按提交日独立分摊
     });
-    walkinLossRows.forEach(function(w){
+    // v2026121101：发生制——全部售后损耗按提交日 + 商品分摊
+    lossRows.forEach(function(w){
       _splitWalkinLossByItem(w).forEach(function(seg){
         if(!productMap[seg.key]){
           var wprod = products.find(function(p){ return p.id === seg.key; });
@@ -24567,10 +24833,10 @@ function exportProfitCSV(){
         d.cost += cost * it.qty;
         d.profit += it.price * it.qty - cost * it.qty - (it.waste||0);
       });
-      d.loss += orderAfterSaleLoss(o);
-      d.profit -= (orderAfterSaleLoss(o));
+      // v2026121101：售后损耗改由下方 lossRows 按提交日独立归属
     });
-    walkinLossRows.forEach(function(w){
+    // v2026121101：发生制——全部售后损耗按提交日计入
+    lossRows.forEach(function(w){
       if(!dateMap[w.date]) dateMap[w.date] = { date: w.date, count:0, revenue:0, cost:0, loss:0, profit:0 };
       dateMap[w.date].loss += w.loss;
       dateMap[w.date].profit -= w.loss;
