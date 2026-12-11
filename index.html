@@ -21,7 +21,10 @@ if('serviceWorker' in navigator){
 <!-- Supabase SDK -->
 <script src="./libs/supabase.min.js"></script>
 <script src="./libs/chart.umd.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/bcryptjs@2.4.3/dist/bcrypt.min.js"></script>
+<!-- v2026121113：bcrypt 原走 jsDelivr 且是同步脚本，国内网络经常连接挂起，会阻塞整页解析
+     （用户看到的就是界面一直转圈、登录框都出不来）。改为同域本地文件 + defer 不阻塞渲染，
+     本地文件缺失时才回退 jsDelivr 兜底。 -->
+<script defer src="./libs/bcrypt.min.js" onerror="(function(){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/bcryptjs@2.4.3/dist/bcrypt.min.js';document.head.appendChild(s);})()"></script>
 <script>
 const SUPABASE_URL = 'https://daxian-soms-proxy.pages.dev/sb';
 const SUPABASE_KEY = 'sb_publishable_x1lj1wREId-JMCVTqxJG6w_mcBK0j2Q';
@@ -1811,7 +1814,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026121112</div>
+          <div class="brand-sub">v2026121113</div>
         </div>
       </div>
     </div>
@@ -6127,7 +6130,9 @@ async function _fetchCloudProfile(username){
     if(data) return data;
   }catch(e){}
   try{
-    const { data: au } = await window._sbpbClient.auth.getUser();
+    // v2026121113：原先这里没有超时——Supabase Auth 接口一旦挂起，_fetchCloudProfile 永久 await，
+    // 登录收尾卡死，按钮一直停在「登录中…」，用户表现就是「一直转圈、登录不上」。
+    const { data: au } = await withTimeout(window._sbpbClient.auth.getUser(), 3000, 'fetchCloudProfileAuth');
     const meta = (au && au.user && au.user.app_metadata) || {};
     return {
       id: (au && au.user && au.user.id) || '',
@@ -6315,7 +6320,22 @@ async function handleLogin(){
     const _auth = await pAuth;
     _ld('③ 云端账号认证：' + _auth.info, _auth.ok ? 'ok' : 'bad');
     if(_auth.ok){
-      await finishLoginViaAuth(user);
+      // v2026121113：登录收尾整体兜底超时。finishLoginViaAuth 内部要查云端资料，
+      // 任何一步挂起都不能让按钮永远停在「登录中…」——超时就先用本机资料进系统。
+      try{
+        await withTimeout(finishLoginViaAuth(user), 8000, '登录收尾');
+      }catch(_fe){
+        _ld('③ 登录收尾：' + ((_fe && _fe.message) || _fe) + '，改用本机资料进入系统', 'warn');
+        let _p = null;
+        try{ _p = _localProfileFor(user); }catch(e){}
+        if(!_p) _p = { id:'', username:user, name:user, role:'sales' };
+        const _safe = {};
+        for(const _k in _p){ if(_k === 'password') continue; _safe[_k] = _p[_k]; }
+        currentUser = _safe;
+        try{ sessionStorage.setItem('soms_current_user', JSON.stringify(_safe)); }catch(e){}
+        showApp();
+        showToast('已进入系统（云端资料补齐较慢，稍后会自动更新）', 'warn', 6000);
+      }
       return;
     }
 
