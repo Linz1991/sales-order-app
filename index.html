@@ -1814,7 +1814,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026121113</div>
+          <div class="brand-sub">v2026121114</div>
         </div>
       </div>
     </div>
@@ -25779,6 +25779,12 @@ window.onload = async function(){
   // 显示加载指示器
   document.getElementById('loginPage').style.display = 'flex';
   document.getElementById('appPage').style.display = 'none';
+  // v2026121114：登录框交互事件提前绑定，不再压在一长串 await 全量同步之后
+  // （慢网下同步链几十次往返，用户填完账号按回车毫无反应，体感就是「卡住」）。
+  try{
+    document.getElementById('loginPass').addEventListener('keydown', e => { if(e.key === 'Enter') handleLogin(); });
+    document.getElementById('loginUser').addEventListener('keydown', e => { if(e.key === 'Enter') document.getElementById('loginPass').focus(); });
+  }catch(e){}
 
   // 在任何云端同步覆盖本地商品前，先备份本机当前商品（用于"以本机为准同步"按钮修复多设备数量不一致）。
   // 必须放在 syncFromCloud 之前：本机 178 来自旧版本最后一次写入，新版首拉云端会把它覆盖成云端的 590。
@@ -25829,23 +25835,29 @@ window.onload = async function(){
 
   // 双向同步：把本地（含新建/修改）数据推送到云端，确保多端/多销售可见。
   // 合并策略本地优先，不会覆盖其他端的订单。RLS 需在 Supabase 关闭才能正常读写。
-  try{
-    await DB.pushToCloud({full:true});
-  }catch(e){
-    console.warn('推送到云端失败:', e.message);
-    showToast('首次同步到云端失败，请检查网络后点“同步到云端”按钮','error');
-  }
-
-  // 再从云端拉取一次，拿到云端商品基准列表后做一次云端对齐去重，
-  // 防止"云端已清理到 180 条，但本地缓存仍有 333 条重复变体"导致数量虚高。
-  try{
-    await DB.syncFromCloud();
-    cleanupDuplicateProducts(window._lastCloudProducts);
-    cleanupDuplicateUsers();
-    cleanupDuplicateCustomers();
-  }catch(e){
-    console.warn('云端对齐去重失败:', e.message);
-  }
+  // v2026121114：这两轮全量同步原先串行 await 在 onload 里，慢网下 6~9 张表 × 2 轮
+  // 几十次网络往返，把登录态恢复与登录框交互一直拖在后面。改为同一条后台任务链：
+  // 相对顺序不变（先推后拉）、次数与流量完全不变，但不再阻塞登录。
+  setTimeout(function(){
+    (async function(){
+      try{
+        await DB.pushToCloud({full:true});
+      }catch(e){
+        console.warn('推送到云端失败:', e && e.message);
+        try{ showToast('首次同步到云端失败，请检查网络后点“同步到云端”按钮','error'); }catch(_){}
+      }
+      // 再从云端拉取一次，拿到云端商品基准列表后做一次云端对齐去重，
+      // 防止"云端已清理到 180 条，但本地缓存仍有 333 条重复变体"导致数量虚高。
+      try{
+        await DB.syncFromCloud();
+        cleanupDuplicateProducts(window._lastCloudProducts);
+        cleanupDuplicateUsers();
+        cleanupDuplicateCustomers();
+      }catch(e){
+        console.warn('云端对齐去重失败:', e && e.message);
+      }
+    })();
+  }, 1500);
 
   // 恢复正常登录流程
   // v2026120701：防串号——优先用本地登录态（用户明确登录的账号），Auth 会话仅作兜底。
@@ -25868,12 +25880,6 @@ window.onload = async function(){
     document.getElementById('loginPage').style.display = 'flex';
     document.getElementById('appPage').style.display = 'none';
   }
-  document.getElementById('loginPass').addEventListener('keydown', e => {
-    if(e.key === 'Enter') handleLogin();
-  });
-  document.getElementById('loginUser').addEventListener('keydown', e => {
-    if(e.key === 'Enter') document.getElementById('loginPass').focus();
-  });
   // v20260910：每 60s 本地检查上门/留仓订单到期提醒（纯本地遍历，不联网，egress=0）
   if(typeof checkDueDateReminders === 'function'){ setInterval(function(){ try{ checkDueDateReminders(); }catch(e){} }, 60000); }
 };
