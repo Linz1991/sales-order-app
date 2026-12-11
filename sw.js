@@ -1,13 +1,29 @@
 // 销售订单管理系统 Service Worker：仅缓存应用壳资源，不缓存 Supabase API 与 version.json，
 // 确保订单等实时业务数据走 network-only，避免多设备看到旧缓存。
 // 缓存名含版本号：每次部署换名 → SW 重新安装 → 强制重新拉取 index.html / 静态资源，杜绝旧 js 残留。
-const CACHE = 'soms-v2026121112';
+const CACHE = 'soms-v2026121113';
+// v2026121113：原先 ASSETS 里同时有 './' 和 './index.html'，两者返回同一份 1.69MB 页面，
+// 每次换版本安装 SW 都要重复下载 3.4MB，慢网下这就是「转圈很久」的主因之一。只留一份。
 const ASSETS = [
-  './',
   './index.html',
   './manifest.json',
-  './icon-192.png'
+  './icon-192.png',
+  './libs/bcrypt.min.js'
 ];
+
+// v2026121113：第三方库/图标等静态资源——缓存优先。
+// 原先所有 GET 都网络优先，每次打开页面都要重新下 supabase(110KB)+chart(208KB)+bcrypt(21KB)，
+// 国内网络下首屏白等十几秒。静态库很少变，且换版本会换 CACHE 名整体作废，不会残留旧文件。
+function isStaticAsset(url) {
+  try {
+    const u = new URL(url);
+    if (u.origin !== self.location.origin) return false;
+    if (u.pathname.includes('/libs/')) return true;
+    if (u.pathname.endsWith('/manifest.json')) return true;
+    if (/\/icon-\d+\.png$/.test(u.pathname)) return true;
+  } catch (_) {}
+  return false;
+}
 
 // 判断请求是否为需要绕过 SW 缓存的实时接口（Supabase REST、版本标记）
 function shouldBypassCache(url) {
@@ -48,7 +64,21 @@ self.addEventListener('fetch', e => {
     return;
   }
 
-  // 应用壳资源：网络优先，离线回退缓存
+  // 静态库/图标：缓存优先，命中即刻返回；未命中才走网络并顺手入缓存
+  if (isStaticAsset(e.request.url)) {
+    e.respondWith(
+      caches.match(e.request).then(m => m || fetch(e.request).then(res => {
+        if (res && res.ok) {
+          const copy = res.clone();
+          caches.open(CACHE).then(c => c.put(e.request, copy));
+        }
+        return res;
+      }))
+    );
+    return;
+  }
+
+  // index.html 等业务页：仍网络优先（保证新版本立刻生效），离线回退缓存
   e.respondWith(
     fetch(e.request)
       .then(res => {
