@@ -1444,6 +1444,8 @@ tbody tr:hover{background:#f0f5f4}
 .detail-locked{color:var(--text-muted)}
 /* v2026121004：管理员备注标识（列表/详情共用） */
 .ord-adm-remark-badge{display:inline-block;margin-right:4px;padding:0 5px;border-radius:4px;background:#fff1e6;border:1px solid #f6c99a;color:#b45309;font-size:10px;line-height:16px;vertical-align:middle;white-space:nowrap}
+/* v2026121112：毛毛备注标识（蓝紫，与管理员备注橙色区分；销售端可见） */
+.ord-mm-remark-badge{display:inline-block;margin-right:4px;padding:0 5px;border-radius:4px;background:#eef2ff;border:1px solid #c7d2fe;color:#4338ca;font-size:10px;line-height:16px;vertical-align:middle;white-space:nowrap}
 .detail-customer{margin-top:14px;padding:14px 16px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:12px}
 .detail-customer-title{font-size:14px;font-weight:600;color:#0f766e;margin-bottom:10px}
 /* 浅绿信息卡片（与订单客户信息同款）：订单信息 / 收款信息 复用 */
@@ -1809,7 +1811,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026121111</div>
+          <div class="brand-sub">v2026121112</div>
         </div>
       </div>
     </div>
@@ -3401,6 +3403,37 @@ const DB = {
                 const _am = (_finalRow.items[0]._afterMeta && typeof _finalRow.items[0]._afterMeta === 'object') ? _finalRow.items[0]._afterMeta : {};
                 if(!_am.createdAt) _am.createdAt = _cSrc;
                 _finalRow.items[0]._afterMeta = _am;
+              }
+            }
+            // 2c v2026121112 订单备注元数据 _orderRemarkMeta：管理员备注 / 毛毛备注字段级按编辑戳取胜。
+            //  adminRemark 用 at、maomaoRemark 用 mmAt；两侧无戳时退回「只补不删」。
+            //  含空串也按戳取胜 → 清空能跨端生效，且不会被另一端旧副本的整行 LWW 补回。
+            if(Array.isArray(_finalRow.items) && _finalRow.items.length){
+              const _rMeta = function(row){ return _collectMeta(row, '_orderRemarkMeta'); };
+              const _cands = [_rMeta(lr), _rMeta(r), _rMeta(_finalRow)].filter(function(m){ return m && typeof m === 'object'; });
+              if(_cands.length){
+                _finalRow.items[0] = _finalRow.items[0] || {};
+                const _cur = (_finalRow.items[0]._orderRemarkMeta && typeof _finalRow.items[0]._orderRemarkMeta === 'object') ? _finalRow.items[0]._orderRemarkMeta : {};
+                const _out = Object.assign({}, _cur);
+                const _stamp = function(m, k){ return (m && m[k]) ? ('' + m[k]) : ''; };
+                let _bestA = null, _bestM = null;
+                _cands.forEach(function(m){
+                  if(m.adminRemark !== undefined || m.at){
+                    if(!_bestA || _stamp(m,'at') > _stamp(_bestA,'at')) _bestA = m;
+                  }
+                  if(m.maomaoRemark !== undefined || m.mmAt){
+                    if(!_bestM || _stamp(m,'mmAt') > _stamp(_bestM,'mmAt')) _bestM = m;
+                  }
+                });
+                if(_bestA){
+                  if(_bestA.adminRemark !== undefined && (_stamp(_bestA,'at') || !_out.adminRemark)) _out.adminRemark = _bestA.adminRemark;
+                  if(_stamp(_bestA,'at')){ _out.at = _stamp(_bestA,'at'); if(_bestA.by != null) _out.by = _bestA.by; }
+                }
+                if(_bestM){
+                  if(_bestM.maomaoRemark !== undefined && (_stamp(_bestM,'mmAt') || !_out.maomaoRemark)) _out.maomaoRemark = _bestM.maomaoRemark;
+                  if(_stamp(_bestM,'mmAt')){ _out.mmAt = _stamp(_bestM,'mmAt'); if(_bestM.mmBy != null) _out.mmBy = _bestM.mmBy; }
+                }
+                _finalRow.items[0]._orderRemarkMeta = _out;
               }
             }
             // ③ 软删除镜像 _delSync（订单级 → items[0] 隐藏键）：跨端「权威」合并
@@ -8036,7 +8069,7 @@ async function renderOrders(){
               ${o.salesName ? `<div class="card-row"><span class="card-label">销售</span><span style="text-align:right">${escapeHtml(o.salesName)}</span></div>` : ''}
               <div class="card-row"><span class="card-label">状态</span>${statusTag(o.status)}${paymentSettledTag(o)}</div>
               <div class="card-row"><span class="card-label">金额</span><b style="color:var(--text)">${money(o.total)}</b></div>
-              ${(o.remark || getOrderAdminRemark(o)) ? `<div class="card-row"><span class="card-label">备注</span><span style="text-align:right">${escapeHtml(o.remark||'')}${getOrderAdminRemark(o)?`<div style="margin-top:2px;color:#c2410c"><span class="ord-adm-remark-badge">管理员备注</span>${escapeHtml(getOrderAdminRemark(o))}</div>`:''}</span></div>` : ''}
+              ${(o.remark || getOrderAdminRemark(o) || getOrderMaomaoRemark(o)) ? `<div class="card-row"><span class="card-label">备注</span><span style="text-align:right">${escapeHtml(o.remark||'')}${getOrderAdminRemark(o)?`<div style="margin-top:2px;color:#c2410c"><span class="ord-adm-remark-badge">管理员备注</span>${escapeHtml(getOrderAdminRemark(o))}</div>`:''}${getOrderMaomaoRemark(o)?`<div style="margin-top:2px;color:#4338ca"><span class="ord-mm-remark-badge">毛毛备注</span>${escapeHtml(getOrderMaomaoRemark(o))}</div>`:''}</span></div>` : ''}
               <div class="card-time" style="font-size:12px;color:var(--text-muted);margin:6px 0">发货日期：${o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>'}</div>
               <div class="card-footer" style="justify-content:center;gap:8px">
                 <button class="btn btn-primary btn-sm" onclick="event.stopPropagation();viewOrder('${o.id}', true)">查看</button>
@@ -8309,7 +8342,7 @@ async function renderOrders(){
             <div class="card-row"><span class="card-label">类型</span>${orderTypeTag(o.type)}</div>
             <div class="card-row"><span class="card-label">金额</span><b style="color:var(--text)">${money(o.total)}</b></div>
             <div class="card-row"><span class="card-label">电话</span><span style="color:var(--text)">${escapeHtml(o.phone)||'未填写'}</span></div>
-            <div class="card-logistics"><span style="color:var(--text-muted)">备注：</span>${escapeHtml(o.remark)||'无'}${getOrderAdminRemark(o)?`<div style="margin-top:2px"><span class="ord-adm-remark-badge">管理员备注</span>${escapeHtml(getOrderAdminRemark(o))}</div>`:''}</div>
+            <div class="card-logistics"><span style="color:var(--text-muted)">备注：</span>${escapeHtml(o.remark)||'无'}${getOrderAdminRemark(o)?`<div style="margin-top:2px"><span class="ord-adm-remark-badge">管理员备注</span>${escapeHtml(getOrderAdminRemark(o))}</div>`:''}${getOrderMaomaoRemark(o)?`<div style="margin-top:2px"><span class="ord-mm-remark-badge">毛毛备注</span>${escapeHtml(getOrderMaomaoRemark(o))}</div>`:''}</div>
     <div class="card-time" style="font-size:12px;color:var(--text-muted);margin-bottom:6px">发货日期：${o.orderDate ? formatOrderDate(o.orderDate) : '<span style="color:var(--text-muted)">未设置</span>'}</div>
     <div class="card-footer" style="display:flex;flex-direction:column;gap:6px;justify-content:center;align-items:center">
       <div style="display:flex;gap:4px;justify-content:center">
@@ -8519,6 +8552,33 @@ function getOrderAdminRemark(o){
   const m = _ordRemarkMeta(o);
   return (m && m.adminRemark != null) ? (''+m.adminRemark) : '';
 }
+// v2026121112：毛毛备注（与管理员备注完全独立的一套字段/权限）。
+// 编辑权限只认 xiaomao 账号（下单操作员），管理员也不能编辑；销售端与其它角色只读可见。
+// 存储复用 items[0]._orderRemarkMeta（单例元数据），字段 maomaoRemark / mmAt / mmBy，
+// 与 adminRemark / at / by 并列，互不覆盖；随 items JSONB 上云，无需新增数据库列。
+function canEditMaomaoRemark(){
+  if(typeof currentUser === 'undefined' || !currentUser) return false;
+  return String(currentUser.username || '').toLowerCase() === 'xiaomao';
+}
+function getOrderMaomaoRemark(o){
+  if(!o) return '';
+  if(o.maomaoRemark != null && (''+o.maomaoRemark) !== '') return ''+o.maomaoRemark;
+  const m = _ordRemarkMeta(o);
+  return (m && m.maomaoRemark != null) ? (''+m.maomaoRemark) : '';
+}
+function _writeOrderMaomaoRemark(o, val){
+  if(!o) return;
+  const v = (val == null ? '' : (''+val)).trim();
+  o.maomaoRemark = v;
+  if(Array.isArray(o.items) && o.items.length){
+    o.items[0] = o.items[0] || {};
+    const meta = Object.assign({}, o.items[0]._orderRemarkMeta || {});
+    meta.maomaoRemark = v;
+    meta.mmAt = nowStr();
+    meta.mmBy = (typeof currentUser !== 'undefined' && currentUser) ? (currentUser.name || currentUser.id || '') : '';
+    o.items[0]._orderRemarkMeta = meta;
+  }
+}
 // v2026121006：备注长度上限（超长备注会撑高列表行、也让订单 items JSONB 无谓膨胀）
 var ORDER_REMARK_MAX_LEN = 500;
 function _clampRemark(v){
@@ -8539,6 +8599,9 @@ function _orderMatchKeyword(o, kw){
   var am = '';
   try{ am = getOrderAdminRemark(o) || ''; }catch(e){ am = ''; }
   if(am.toLowerCase().includes(k)) return true;
+  var mm = '';
+  try{ mm = (typeof getOrderMaomaoRemark === 'function' ? getOrderMaomaoRemark(o) : '') || ''; }catch(e){ mm = ''; }
+  if(mm.toLowerCase().includes(k)) return true;
   if((o.items || []).some(function(it){ return it && (it.name || '').toLowerCase().includes(k); })) return true;
   return false;
 }
@@ -8570,7 +8633,8 @@ function orderRemarkCellHtml(o, opts){
   opts = opts || {};
   const sales = (o && o.remark) ? (''+o.remark).trim() : '';
   const adm = getOrderAdminRemark(o);
-  if(!sales && !adm) return '<span style="color:var(--text-muted)">-</span>';
+  const mm = (typeof getOrderMaomaoRemark === 'function') ? getOrderMaomaoRemark(o) : '';
+  if(!sales && !adm && !mm) return '<span style="color:var(--text-muted)">-</span>';
   const maxW = opts.maxWidth || 200;
   // v2026121005：单行 ellipsis 在 190px 窄列里只能看到 6~7 个字，备注基本等于看不到；
   // 改为最多 2 行截断（完整内容仍在 title 悬浮提示里），信息量更实用。
@@ -8582,14 +8646,19 @@ function orderRemarkCellHtml(o, opts){
   if(adm){
     h += '<div title="'+escAttr(adm)+'" style="margin-top:3px;'+_clamp+'"><span class="ord-adm-remark-badge">管理员备注</span><span style="color:#c2410c">'+escapeHtml(adm)+'</span></div>';
   }
+  if(mm){
+    h += '<div title="'+escAttr(mm)+'" style="margin-top:3px;'+_clamp+'"><span class="ord-mm-remark-badge">毛毛备注</span><span style="color:#4338ca">'+escapeHtml(mm)+'</span></div>';
+  }
   return h;
 }
 // 订单详情里的备注区（销售备注 + 管理员备注），编辑态/上门订单不渲染（上门沿用原有布局）
 function _orderRemarkPanelHtml(order, isAdmin){
   const salesRemark = order.remark ? (''+order.remark) : '';
   const adminRemark = getOrderAdminRemark(order);
+  const mmRemark = getOrderMaomaoRemark(order);
   const canSales = canEditSalesRemark(order, isAdmin);
   const canAdmin = !!isAdmin;
+  const canMm = canEditMaomaoRemark();
   const statusHint = (order.status === 'pending')
     ? (canSales ? '待下单阶段可修改' : (isAdmin ? '待下单' : '管理员正在操作该订单，暂不可修改'))
     : '订单已下单，销售不可修改（仅可查看）';
@@ -8606,8 +8675,8 @@ function _orderRemarkPanelHtml(order, isAdmin){
       : '<div style="font-size:13px;color:var(--text-muted)">无</div>';
   }
   h += '</div>';
-  h += '<div>';
-  h += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="ord-adm-remark-badge" style="font-size:11px;line-height:18px">管理员备注</span><span style="font-size:11px;color:var(--text-muted)">'+(canAdmin?'仅管理员可编辑，销售端可见':'仅管理员可编辑')+'</span></div>';
+  h += '<div style="margin-bottom:12px">';
+  h += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="ord-adm-remark-badge" style="font-size:11px;line-height:18px">管理员备注</span></div>';
   if(canAdmin){
     h += '<textarea class="form-control" id="orderAdminRemarkInput" maxlength="'+ORDER_REMARK_MAX_LEN+'" style="min-height:56px" placeholder="管理员内部备注（销售端同样可见）">'+escapeHtml(adminRemark)+'</textarea>';
     h += '<div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px"><button class="btn btn-primary btn-sm" onclick="saveOrderRemarkField(\''+order.id+'\',\'admin\')">保存管理员备注</button><span style="font-size:11px;color:var(--text-muted)">最多 '+ORDER_REMARK_MAX_LEN+' 字</span></div>';
@@ -8616,10 +8685,21 @@ function _orderRemarkPanelHtml(order, isAdmin){
       ? '<div style="font-size:13px;white-space:pre-wrap;color:#92400e;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:8px 10px">'+escapeHtml(adminRemark)+'</div>'
       : '<div style="font-size:13px;color:var(--text-muted)">无</div>';
   }
+  h += '</div>';
+  h += '<div>';
+  h += '<div style="display:flex;align-items:center;gap:8px;margin-bottom:6px"><span class="ord-mm-remark-badge" style="font-size:11px;line-height:18px">毛毛备注</span></div>';
+  if(canMm){
+    h += '<textarea class="form-control" id="orderMaomaoRemarkInput" maxlength="'+ORDER_REMARK_MAX_LEN+'" style="min-height:56px" placeholder="填写毛毛备注（销售端可见）">'+escapeHtml(mmRemark)+'</textarea>';
+    h += '<div style="display:flex;align-items:center;justify-content:space-between;margin-top:6px"><button class="btn btn-primary btn-sm" onclick="saveOrderRemarkField(\''+order.id+'\',\'maomao\')">保存毛毛备注</button><span style="font-size:11px;color:var(--text-muted)">最多 '+ORDER_REMARK_MAX_LEN+' 字</span></div>';
+  } else {
+    h += mmRemark
+      ? '<div style="font-size:13px;white-space:pre-wrap;color:#3730a3;background:#eef2ff;border:1px solid #c7d2fe;border-radius:8px;padding:8px 10px">'+escapeHtml(mmRemark)+'</div>'
+      : '<div style="font-size:13px;color:var(--text-muted)">无</div>';
+  }
   h += '</div></div>';
   return h;
 }
-// 保存备注（field: 'sales' | 'admin'）。权限与状态在这里二次兜底，不依赖界面按钮是否隐藏
+// 保存备注（field: 'sales' | 'admin' | 'maomao'）。权限与状态在这里二次兜底，不依赖界面按钮是否隐藏
 async function saveOrderRemarkField(orderId, field){
   const orders = DB.get('orders');
   const idx = orders.findIndex(o => o.id === orderId);
@@ -8629,6 +8709,7 @@ async function saveOrderRemarkField(orderId, field){
   // v2026121005：写前快照，供审计留痕比对（只在真的改动了才记日志）
   const _prevSales = (o.remark == null ? '' : ('' + o.remark)).trim();
   const _prevAdmin = getOrderAdminRemark(o);
+  const _prevMm = getOrderMaomaoRemark(o);
   // v2026121006：超长备注统一截断（maxlength 只拦键盘输入，粘贴/脚本赋值仍可能超限）
   var _truncated = false;
   function _pick(el){
@@ -8642,6 +8723,10 @@ async function saveOrderRemarkField(orderId, field){
     if(!isAdmin){ showToast('仅管理员可编辑管理员备注','error'); return false; }
     const el = document.getElementById('orderAdminRemarkInput');
     _writeOrderAdminRemark(o, _pick(el));
+  } else if(field === 'maomao'){
+    if(!canEditMaomaoRemark()){ showToast('仅小毛可编辑毛毛备注','error'); return false; }
+    const el = document.getElementById('orderMaomaoRemarkInput');
+    _writeOrderMaomaoRemark(o, _pick(el));
   } else {
     if(!canEditSalesRemark(o, isAdmin)){
       showToast(o.status === 'pending' ? '无权修改该订单备注' : '订单已下单，备注不可再修改','error');
@@ -8657,11 +8742,11 @@ async function saveOrderRemarkField(orderId, field){
   if(typeof _pinWriteLock === 'function') _pinWriteLock(orderId);
   // v2026121005：审计留痕（管理员备注要展示给销售，必须能追溯谁在何时改的）
   try{
-    const _after = (field === 'admin') ? getOrderAdminRemark(o) : (o.remark == null ? '' : ('' + o.remark)).trim();
-    const _before = (field === 'admin') ? _prevAdmin : _prevSales;
+    const _after = (field === 'admin') ? getOrderAdminRemark(o) : ((field === 'maomao') ? getOrderMaomaoRemark(o) : (o.remark == null ? '' : ('' + o.remark)).trim());
+    const _before = (field === 'admin') ? _prevAdmin : ((field === 'maomao') ? _prevMm : _prevSales);
     if(_before !== _after){
       logAudit({
-        action: (field === 'admin' ? 'order_admin_remark' : 'order_sales_remark'),
+        action: (field === 'admin' ? 'order_admin_remark' : (field === 'maomao' ? 'order_maomao_remark' : 'order_sales_remark')),
         targetType: 'order', targetId: orderId, targetLabel: (o.customerName || o.contact || orderId),
         before: _before, after: _after
       });
@@ -11370,8 +11455,13 @@ function renderOrderDetail(){
         </div>
         ${getOrderAdminRemark(order) ? `
         <div class="form-group">
-          <label class="form-label"><span class="ord-adm-remark-badge">管理员备注</span><span style="font-size:11px;color:var(--text-muted);font-weight:normal;margin-left:4px">只读，由管理员填写</span></label>
+          <label class="form-label"><span class="ord-adm-remark-badge">管理员备注</span></label>
           <div style="font-size:13px;white-space:pre-wrap;color:#92400e;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:8px 10px">${escapeHtml(getOrderAdminRemark(order))}</div>
+        </div>` : ''}
+        ${getOrderMaomaoRemark(order) ? `
+        <div class="form-group">
+          <label class="form-label"><span class="ord-mm-remark-badge">毛毛备注</span></label>
+          <div style="font-size:13px;white-space:pre-wrap;color:#3730a3;background:#eef2ff;border:1px solid #c7d2fe;border-radius:8px;padding:8px 10px">${escapeHtml(getOrderMaomaoRemark(order))}</div>
         </div>` : ''}
       ` : `
         ${detailTopCardsHtml}
