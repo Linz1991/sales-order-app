@@ -1814,7 +1814,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026121114</div>
+          <div class="brand-sub">v2026121115</div>
         </div>
       </div>
     </div>
@@ -14030,6 +14030,11 @@ function _isStockDeducted(order){
   if(!order) return false;
   if(order._stockDeducted === true) return true;
   const st = String(order.status || '').trim();
+  // v2026121115：上门单(door) 库存由「备货状态」驱动、点完成才扣（11-17 拍板），
+  //   「已下单(confirmed)」并没有发生整单出库，不能沿用普通/留仓的「非 pending 即已扣」口径
+  //   把发货仓锁成只读。这与 saveItemShipWarehouse 里对 door 跳过 _shipWhChangeBlocked 守卫一致。
+  //   仅 confirmed 视为未扣；已完成/已发货等状态仍按原口径锁定，_stockDeducted 显式标记优先。
+  if(String(order.type || '').trim() === 'door' && st === 'confirmed') return false;
   return (st !== '' && st !== 'pending' && st !== 'canceled' && st !== 'cancelled');
 }
 // v2026103010 是否禁止本次发货仓变更：仅当「已出库」且 本仓⇄非本仓 口径翻转时拦截。
