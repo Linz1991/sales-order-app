@@ -1814,7 +1814,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026121115</div>
+          <div class="brand-sub">v2026121901</div>
         </div>
       </div>
     </div>
@@ -8656,9 +8656,10 @@ function orderRemarkCellHtml(o, opts){
   const mm = (typeof getOrderMaomaoRemark === 'function') ? getOrderMaomaoRemark(o) : '';
   if(!sales && !adm && !mm) return '<span style="color:var(--text-muted)">-</span>';
   const maxW = opts.maxWidth || 200;
-  // v2026121005：单行 ellipsis 在 190px 窄列里只能看到 6~7 个字，备注基本等于看不到；
-  // 改为最多 2 行截断（完整内容仍在 title 悬浮提示里），信息量更实用。
-  const _clamp = 'max-width:'+maxW+'px;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;word-break:break-word;line-height:1.45;text-align:left';
+  // v2026121801：备注必须完整展示（用户反馈「管理员备注展示不完整」）。
+  // 此前 -webkit-line-clamp:2 只显示 2 行、吃掉长备注尾巴；改为不限行数自然换行完整可见。
+  // white-space:pre-wrap 保留手工换行；overflow-wrap:anywhere 兜住超长无空格串。
+  const _clamp = 'max-width:'+maxW+'px;word-break:break-word;overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.45;text-align:left';
   let h = '';
   if(sales){
     h += '<div title="'+escAttr(sales)+'" style="'+_clamp+'">'+escapeHtml(sales)+'</div>';
@@ -13712,7 +13713,8 @@ function detectExpressCompany(trackingNo) {
 // - 订单处于「待下单」且该商品尚未下单 → 成本实时跟随商品库（商品管理改成本，订单成本/利润随之变化）；
 // - 该商品已点「下单」或订单已转「已下单」（及以后状态）→ 成本用下单瞬间固化的快照 it.cost
 //   （改商品库成本不影响已下单订单的利润，保证历史利润不被篡改）。
-// v20261029：利润成本优先取值——算利润用「利润成本」独立字段，利润为 null/空时回落采购成本。
+// v20261029：利润成本优先取值——算利润用「利润成本」独立字段。
+// v2026121901：利润成本为 0/null/空时回落「售价」，不再回落采购成本（用户口径）。
 // 全系统利润核算统一走这里，避免 effectiveItemCost/freezeOrderItemCosts/markItemOrdered/报表 各处重复且口径漂移。
 function prodProfitCost(prod){
   // v2026103001 修复：0 视为「未设置」，必须回落采购成本。
@@ -13728,7 +13730,13 @@ function prodProfitCost(prod){
       : prod.profit_cost;
     const _pc = Number(_raw);
     if(!isNaN(_pc) && _pc > 0) return _pc;
-    return Number(prod.cost) || 0;
+    // v2026121901：利润成本 0/空 → 回落「售价」，不再回落采购成本。
+    // 用户口径：利润成本没录时宁可让利润=售价−售价=0（保守、可发现），
+    // 也不要拿采购成本算出虚高/错乱利润（12-17~12-19 OOU大白熊断成本窗口期 6 单冻成采购成本 1041.67 的根因）。
+    // 采购成本只用于加权入库/库存价值，绝不参与利润核算的回落。
+    const _p = Number(prod.price);
+    if(!isNaN(_p) && _p > 0) return _p;
+    return 0;
   }
   return 0;
 }
@@ -20610,7 +20618,7 @@ async function saveProduct(){
   //   优先取利润成本，利润成本未填/非正数时回落到采购成本（与利润列显示口径 prodProfitCost 完全一致）；
   //   该基准未填，或仍与售价完全相同且未勾「成本已核实」→ 继续保持提醒。
   //   新建商品利润成本默认=售价，仍会正常提醒。
-  const _calibBasis = Number(prodProfitCost({ profitCost: profitCost, cost: cost })) || 0;
+  const _calibBasis = Number(prodProfitCost({ profitCost: profitCost, cost: cost, price: price })) || 0;
   const stillUncalibrated = !_calibBasis || (_calibBasis === Number(price) && !calibConfirmed);
 
   try{
