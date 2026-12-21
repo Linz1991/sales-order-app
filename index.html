@@ -1814,7 +1814,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026121901</div>
+          <div class="brand-sub">v2026122001</div>
         </div>
       </div>
     </div>
@@ -3722,6 +3722,13 @@ const DB = {
         snakeData = snakeData.map(function(o){
           const f = {};
           Object.keys(o).forEach(function(k){ if(prodCols.has(k)) f[k] = o[k]; });
+          // v2026122001：利润成本仅「明确正数」才推云，与单条路径 _productRowToSnake / _pushDirtyRows 同口径。
+          // 本地 profit_cost 空/0/负时删掉该列＝保留云端已有正数，绝不让整行 upsert 把云端利润成本洗成 null。
+          if(Object.prototype.hasOwnProperty.call(f, 'profit_cost')){
+            const _pc = Number(f.profit_cost);
+            if(isNaN(_pc) || _pc <= 0) delete f.profit_cost;
+            else f.profit_cost = _pc;
+          }
           return f;
         });
       }
@@ -10220,12 +10227,18 @@ function initProfitCostFromCost(){
       const cur = Number(p.profitCost);
       const hasValid = (p.profitCost !== undefined && p.profitCost !== null && p.profitCost !== '') && !isNaN(cur) && cur > 0;
       if(hasValid) return;
-      const c = Number(p.cost) || 0;
+      // v2026122001：回填口径与 prodProfitCost 统一——利润成本空时回落「售价」，绝不回落采购成本。
+      // 旧逻辑 fill=cost 优先，会把利润成本填成采购成本；配合下方 fromCloud 不推云虽已不洗云，
+      // 但本地值仍违背「利润成本空=售价」口径，故改为售价优先、无售价才跳过。
       const pr = Number(p.price) || 0;
-      const fill = c > 0 ? c : (pr > 0 ? pr : 0);
-      if(fill > 0){ p.profitCost = fill; changed = true; }
+      if(pr > 0){ p.profitCost = pr; changed = true; }
     });
-    if(changed) DB.set('products', products);
+    // v2026122001：本地显示兜底回填「绝不推云」。
+    // 此前 DB.set('products') 会把回填行标脏 → _pushDirtyRows 推云 → 把云端已有的正数 profit_cost
+    // 洗成采购成本（本地 fill=cost），这正是 12-19~12-20 多个商品利润成本被改错的根因。
+    // fromCloud:true 语义＝云端是真相源、只落本机不标脏不反推，符合「仅本地显示兜底」。
+    // 云端利润成本仍以用户手工保存(saveProduct→pushSingleProductToCloud)为唯一写入来源。
+    if(changed) DB.set('products', products, { fromCloud: true });
   }catch(e){}
 }
 // v2026102102 库存系统：suppliers/purchases/stock_logs 三表存在性探测（与商品 stock 列探测同机制的"表存在才推送/拉取"保护）
