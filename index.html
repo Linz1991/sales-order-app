@@ -1814,7 +1814,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026122001</div>
+          <div class="brand-sub">v2026122202</div>
         </div>
       </div>
     </div>
@@ -11744,7 +11744,7 @@ function renderOrderDetail(){
                   <td>${escapeHtml(it.name)}</td>
                   <td>${it.qty}</td>
                   <td>${escapeHtml(it.expressCompany) || '<span style="color:var(--text-muted)">-</span>'}</td>
-                  <td><input type="text" class="form-control" id="trackItem_${i}" value="${escapeHtml(it.trackingNo) || ''}" placeholder="输入运单号" style="padding:6px 10px;min-width:160px" onchange="persistTrackingDraft('${escapeJsStr(order.id)}', ${i}, this.value)"></td>
+                  <td><input type="text" class="form-control" id="trackItem_${i}" value="${escapeHtml(it.trackingNo) || ''}" placeholder="输入运单号" style="padding:6px 10px;min-width:160px" oninput="_debounceTrackDraft('${escapeJsStr(order.id)}', ${i}, this.value)" onblur="persistTrackingDraft('${escapeJsStr(order.id)}', ${i}, this.value)"></td>
                   <td>${getLogisticsStatusTag(it)}</td>
                   <td>${it.trackingNo ? `<button class="btn btn-primary btn-sm" onclick="queryLogistics(escapeJsStr(order.id), ${i}, escapeJsStr(it.trackingNo))">查看</button>` : ''}</td>
                 </tr>
@@ -15189,6 +15189,18 @@ function doFallbackCopy(text, cnt){
 // 详情页「物流信息」模块内联运单号输入框的「失焦即存」：仅把单号写回本地并推送云端，
 // 不触发状态自动流转（状态流转仍由「保存修改」按钮统一处理）。避免停留在已下单详情页期间，
 // 因 Realtime/15秒轮询触发详情重渲染，把尚未点「保存修改」的运单号输入框重置为空（修复“填了一会物流单号突然没了”）。
+// v2026122201：物流单号「输入即存」防抖包装。
+// 旧实现只有 onchange（失焦才存），用户填完单号直接点确认弹窗时，blur 与确认回调竞争，
+// 单号还没写进 DB 就被确认回调用旧 orders 覆盖 → 单号消失。改 oninput 即时存（防抖 400ms）+ onblur 兜底。
+let _trackDraftTimer = null;
+function _debounceTrackDraft(orderId, itemIndex, value){
+  const key = orderId + '#' + itemIndex;
+  clearTimeout(_trackDraftTimer);
+  _trackDraftTimer = setTimeout(function(){
+    _trackDraftTimer = null;
+    persistTrackingDraft(orderId, itemIndex, value);
+  }, 400);
+}
 function persistTrackingDraft(orderId, itemIndex, value){
   const orders = DB.get('orders');
   const idx = orders.findIndex(o => o.id === orderId);
@@ -15231,15 +15243,38 @@ function updateAdminTrackBtn(order){
     btn.textContent = '保存修改' + (items.length ? '（已填 '+filled+'/'+items.length+' 单号）' : '');
   }
 }
+// v2026122201：确认/取消回调执行前，从 DOM 实时收集所有物流单号写入 order.items，
+// 避免 onchange/oninput 防抖尚未落库时，确认回调用旧 orders 覆盖导致单号消失。
+function syncTrackFromDom(order){
+  if(!order || !Array.isArray(order.items)) return;
+  order.items.forEach(function(it, i){
+    const el = document.getElementById('trackItem_' + i);
+    if(el){
+      const v = (el.value || '').trim();
+      if(v !== (it.trackingNo || '')) it.trackingNo = v;
+      if(v) it.expressCompany = detectExpressCompany(v);
+    }
+    const whEl = document.getElementById('whTrackItem_' + i);
+    if(whEl){
+      const v = (whEl.value || '').trim();
+      if(v !== (it.trackingNo || '')) it.trackingNo = v;
+      if(v) it.expressCompany = detectExpressCompany(v);
+    }
+  });
+}
 function refreshAdminTrackCountAndMaybeFlow(orderId, orders, order, idx){
   if(!order) return;
   updateAdminTrackBtn(order);
   // 填满最后一个（且非无需物流、且状态可推进、且非上门订单）→ 弹确认并自动流转「待反馈」
   const items = Array.isArray(order.items) ? order.items : [];
+  // v2026122201：判断「全部填满」前先从 DOM 同步最新输入框值（防抖未落库的也算上），杜绝误判
+  syncTrackFromDom(order);
   const allTracked = items.length > 0 && items.every(function(it){ return (it.trackingNo||'').trim() !== ''; });
   if(allTracked && !order.noTracking && ['pending','confirmed','shipped'].includes(order.status) && order.type !== 'door'){
     const auditBeforeStatus = order.status;
     showConfirm('所有商品物流单号已录入，确认将该订单转入「待反馈」？', function(){
+      // v2026122201：确认时再次从 DOM 收集所有单号（防抖定时器可能与点击竞争），确保落库的是用户刚填的值
+      syncTrackFromDom(order);
       order.status = 'feedback';
       order.feedbackAt = nowStr();
       _outboundOnShipped(order); // v2026103002：录满单号转待反馈 = 已发货，触发扣库存+写流水
@@ -15249,6 +15284,8 @@ function refreshAdminTrackCountAndMaybeFlow(orderId, orders, order, idx){
       showToast('订单已转入待反馈', 'success');
       renderOrderDetail();
     }, function(){
+      // v2026122201：取消转入待反馈时，同样先同步 DOM 单号，只保留「运输中」而不丢单号
+      syncTrackFromDom(order);
       order.status = 'shipped';
       order.shippedAt = order.shippedAt || nowStr();
       _outboundOnShipped(order); // v2026103002：保持运输中也是发货事实，触发扣库存+写流水
@@ -21221,11 +21258,26 @@ function savePayment(orderId){
   const paymentSettled = recomputeOrderSettled(orderId);
   logAudit({action:'collect_payment', targetType:'order', targetId: orderId, targetLabel: order.customerName, before: '', after: amount, detail: '收款 '+money(amount)+' / 阶段 '+(stage||'-')+' / 方式 '+method+(paymentSettled ? ' / 订单已结清' : '')});
   closeModal();
+  // v2026122202：收款必须「先上云再报成功」。
+  // 旧实现只 schedulePushToCloud()（800ms 防抖），用户记完尾款立刻刷新/切设备，或推送失败，
+  // payments 没上云、订单 paymentSettled 没回写 → 尾款判定回退成「没收到」，点完成仍提示补尾款。
+  // 这里立即强制推 payments + orders 两张表，成功才报「已记录」，失败明确警告仅存本机。
+  const _syncPayment = (async function(){
+    if(!window._sbpbClient) return false;
+    let ok = true;
+    try{ await DB.syncTable('payments'); }catch(e){ ok = false; }
+    try{ await DB.syncTable('orders'); }catch(e){ ok = false; }
+    return ok;
+  })();
   if(method === '微信支付'){
     const wt = money(getWechatTotal(order.salesId));
-    showToast('微信收款已记录，当前微信收款总额：' + wt, 'success');
+    _syncPayment.then(function(ok){
+      showToast(ok ? ('微信收款已记录，当前微信收款总额：' + wt) : '⚠️ 收款仅存本机、未同步上云，请点「同步到云端」重试', ok ? 'success' : 'error', ok ? 3000 : 7000);
+    });
   }else{
-    showToast('收款记录已添加','success');
+    _syncPayment.then(function(ok){
+      showToast(ok ? '收款记录已添加' : '⚠️ 收款仅存本机、未同步上云，请点「同步到云端」重试', ok ? 'success' : 'error', ok ? 3000 : 7000);
+    });
   }
   if(window._collectBalancePayment){
     navigate('collect-balance');
@@ -21233,7 +21285,6 @@ function savePayment(orderId){
     renderOrderDetail();
   }
   window._collectBalancePayment = false;
-  schedulePushToCloud();
 }
 
 /* ============ 销售提成 ============ */
