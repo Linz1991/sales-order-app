@@ -197,7 +197,8 @@ async function adminSyncOrders(){
       if(_remaining <= 0){
         showToast('今日已达上限（'+_limit+' 次），明天再试；或打开 devtools → Application → Local Storage 删除 soms_repair_retry 临时解锁', 'error');
       } else {
-        showToast('补拉失败：云端拉取超时/异常。可重试或打开 devtools 调 DB.repairMissingOrders("admin-manual") 看 console', 'error');
+        const _err = DB._lastRepairError || '云端拉取超时/异常';
+        showToast('补拉失败：' + _err + (/次数已用完|过于频繁/.test(_err) ? '；可删除 soms_repair_retry 临时解锁' : '（本次不计次数，可直接重试）'), 'error', 8000);
       }
       return;
     }
@@ -208,6 +209,8 @@ async function adminSyncOrders(){
     if(typeof renderSidebar === 'function'){ try{ renderSidebar(); }catch(e){} }
     // 弹一个结果卡片，让 admin 看清楚「拉回多少、还剩多少配额」，避免「以为没恢复」反复点。
     showAdminSyncResult(_before, _after, _delta, _remaining - 1);
+    // v2026122206：部分批补拉失败时明确提示「还剩几批」，不静默吞掉。
+    if(DB._lastRepairError) showToast(DB._lastRepairError + '，可再点一次「同步到云端」继续补齐', 'warning', 7000);
     // v20260938：补拉后若仍有缺失，直接提示具体单号，方便定位 RLS/游标等深层问题。
     try{
       const _stillMissing = await findOrderGapIds();
@@ -1814,7 +1817,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026122202</div>
+          <div class="brand-sub">v2026122207</div>
         </div>
       </div>
     </div>
@@ -2020,10 +2023,48 @@ const DB = {
       return this._memDecorate(key, JSON.parse(raw)) || [];
     }catch(e){ return []; }
   },
+  // v2026122204/2205/2207：云端落库前的「未上云改动保护」，按表通用。
+  // 真正的云端落库是 5 处旁路写入：_loadTable / pullTableAuthoritative / syncIncremental /
+  // syncTable(full) / repairMissingOrders，各自在写 localStorage 前调用本函数；DB.set 仅在显式
+  // cloudPull 时兜底（fromCloud 只表示不标脏，不能当成「数据来自云端」）。命中保护表的行一律保留
+  // 本地版本，不让云端旧副本洗掉或删除传播误删。
+  _guardPendingPushRows(key, cloudRows, localHint){
+    try{
+      if(typeof _hasPendingPush !== 'function' || !Array.isArray(cloudRows)) return cloudRows;
+      const m = (window._pendingPushRows || {})[key];
+      if(!m || !Object.keys(m).length) return cloudRows; // 保护表为空 → 零额外开销，不做整表 JSON.parse
+      const byId = {};
+      const rows = Array.isArray(localHint) ? localHint : (this._baseline(key) || []);
+      rows.forEach(function(r){ if(r && r.id != null) byId[r.id] = r; });
+      const rank = function(s){ return ({pending:0, confirmed:1, shipped:1, feedback:2, feedback_done:3, completed:4}[s] || 0); };
+      return cloudRows.map(function(r){
+        if(!r || r.id == null || !_hasPendingPush(key, r.id)) return r;
+        const lr = byId[r.id];
+        if(!lr) return r; // 本地已无该行 → 不拦云端
+        const kept = Object.assign({}, lr); // 浅拷贝，不污染 DB.get 的 _mem 缓存
+        // 状态只进不退：仅 orders 适用，云端更靠后的正向流转时只穿透状态字段
+        if(key === 'orders' && rank(r.status) > rank(kept.status)){
+          kept.status = r.status;
+          if(r.feedbackAt) kept.feedbackAt = r.feedbackAt;
+          if(r.shippedAt) kept.shippedAt = r.shippedAt;
+          if(r.completedAt) kept.completedAt = r.completedAt;
+        }
+        return kept;
+      });
+    }catch(e){ return cloudRows; }
+  },
   set(key, val, opts){
     // v2026110410：售后表任何写入（含云端拉取落库）都使售后损耗索引失效，保证 orderAfterSaleLoss 实时
     if(key === 'aftersales' && typeof invalidateAsLossIndex === 'function') invalidateAsLossIndex();
     if(key === 'users') val = this._scrubUserPasswords(val);
+    // v2026122205：只有显式标注 cloudPull 的「云端拉取落库」才走保护。
+    // 🔴 fromCloud:true 的真实语义只是「云端是真相源、只落本机不标脏不反推」，也被本地计算落库复用
+    // （initProfitCostFromCost 回填售价、_applyProductXxx 合并结果），不能当成「数据来自云端」，
+    // 否则保护会把本地刚算出的利润成本当成云端旧副本挡回去。真正的云端落库在
+    // _loadTable / pullTableAuthoritative / syncIncremental / syncTable(full) 四处旁路写入，已各自收口。
+    if(opts && opts.cloudPull === true && typeof this._guardPendingPushRows === 'function'){
+      val = this._guardPendingPushRows(key, val);
+    }
     // v2026081904 行级脏标记：写入时记录新增/变化 id，供增量上推只 upsert 脏行
     // （避免全量 upsert 刷新未改行的 updated_at，导致增量查询退化成全量、egress 暴涨）。
     // v20260907：脏标记从 orders/products 扩展到全部上云表（含 customers/aftersales/payments/commissions），
@@ -2077,6 +2118,8 @@ const DB = {
           dirty.push(r.id);
         });
         this._addDirty(key, dirty);
+        // v2026122204：本地改动登记「待成功上云」保护，直到脏行 upsert 成功才释放
+        if(typeof _pinPendingPush === 'function'){ try{ _pinPendingPush(key, dirty); }catch(e){} }
       }catch(e){}
     }
     // #3b (v2026101005) fromCloud 拉云覆盖时，保留本地已有的真实 created_at：
@@ -2497,6 +2540,8 @@ const DB = {
             }
           });
         }
+        // v2026122205：2 分钟增量拉取落库前，保留本端「未成功上云」的行
+        merged = this._guardPendingPushRows(t, merged, local);
         localStorage.setItem('soms_'+t, JSON.stringify(t === 'users' ? this._scrubUserPasswords(merged) : merged));
         // v20260910：游标 maxTs 按表配置字段取值（products.created_at / orders.updated_at）
         // v20261003：products 游标改按 epoch 时间戳比较推进（根因见 _advanceCursorTs 注释：
@@ -2620,9 +2665,13 @@ const DB = {
       }
       // 售后工单：云端已被清空（或本就为空）时，强制清空本地缓存，避免刷新后本地旧单被合并逻辑复活上云。
       // 正常新建售后单会即时上云（cloud 非空），不会受影响。
+      // v2026122205：本端还有未上云的售后改动时绝不清空，否则刚新建、推送尚未落地的单会被直接抹掉。
       if(key === 'aftersales' && (!cloud || cloud.length === 0)){
-        localStorage.setItem('soms_aftersales', JSON.stringify([]));
-        return [];
+        const _asPending = (window._pendingPushRows || {}).aftersales;
+        if(!_asPending || !Object.keys(_asPending).length){
+          localStorage.setItem('soms_aftersales', JSON.stringify([]));
+          return [];
+        }
       }
       // 商品表：把原始云端列表暂存，供启动时去重对齐使用（避免本地旧缓存重复上云）
       if(key === 'products') window._lastCloudProducts = cloud || [];
@@ -2636,9 +2685,13 @@ const DB = {
           if(cloudIds.has(r.id)) return true;
           const ct = Date.parse((r.createdAt || '').replace(' ', 'T'));
           if(!isNaN(ct) && ct > _graceCutoff) return true;
+          // v2026122205：未上云的本地改动不受 30 秒宽限期限制
+          if(typeof _hasPendingPush === 'function' && _hasPendingPush(key, r.id)) return true;
           return false;
         });
       }
+      // v2026122205：全量加载落库前，保留本端「未成功上云」的行，防云端旧副本整行覆盖
+      merged = this._guardPendingPushRows(key, merged, local);
       localStorage.setItem('soms_'+key, JSON.stringify(key === 'users' ? this._scrubUserPasswords(merged) : merged));
       return merged;
     }catch(e){
@@ -2726,6 +2779,10 @@ const DB = {
             var ct = Date.parse((r.createdAt || '').replace(' ', 'T'));
             if(!isNaN(ct) && ct > _graceCutoff) return true; // 30 秒内新建 → 保留
           }
+          // v2026122205：本行还有「未成功上云」的本地改动 → 不受 30 秒宽限期限制，一律保留。
+          // 否则推送失败/超时后本地新建的售后单、采购单会被当成「他人已删除」直接抹掉，
+          // 表现为「提交成功但列表里找不到」（30 秒宽限期只是权宜之计，不是可靠依据）。
+          if(typeof _hasPendingPush === 'function' && _hasPendingPush(key, r.id)) return true;
           return false;                               // 超过宽限期仍不在云端 → 删除传播
         });
       }
@@ -2758,6 +2815,8 @@ const DB = {
           return o;
         });
       }
+      // v2026122205：权威拉取落库前，保留本端「未成功上云」的行（此处旁路 DB.set，必须单独收口）
+      merged = this._guardPendingPushRows(key, merged, local);
       localStorage.setItem('soms_'+key, JSON.stringify(key === 'users' ? this._scrubUserPasswords(merged) : merged));
       if(key === 'products') window._lastCloudProducts = cloud || [];
       return merged;
@@ -2818,16 +2877,30 @@ const DB = {
     const _isAdmin = !!(currentUser && currentUser.role === 'admin');
     return _isAdmin ? 50 : 10;
   },
+  // v2026122206：配额只在「补拉成功」时计入；失败由 _refundRepairRetry 回滚，
+  // 避免弱网下反复失败把 admin 50 次 / 销售 10 次配额烧光 → 之后再也补不回订单。
+  // 另设独立「尝试次数」上限（=配额×5），防止失败无限重试打爆 egress。
   _canRetryRepairToday(){
     const _today = todayStr();
     let st = {};
     try{ st = JSON.parse(localStorage.getItem('soms_repair_retry') || '{}') || {}; }catch(e){ st = {}; }
-    if(st.date !== _today) st = { date: _today, count: 0 };
+    if(st.date !== _today) st = { date: _today, count: 0, attempts: 0 };
     const _limit = this._repairRetryLimit();
     if((st.count || 0) >= _limit) return false;
+    if((st.attempts || 0) >= _limit * 5) return false;
     st.count = (st.count || 0) + 1;
+    st.attempts = (st.attempts || 0) + 1;
     try{ localStorage.setItem('soms_repair_retry', JSON.stringify(st)); }catch(e){}
     return true;
+  },
+  // 补拉失败时归还本次「成功配额」，但保留 attempts（失败熔断仍生效）
+  _refundRepairRetry(){
+    const _today = todayStr();
+    let st = {};
+    try{ st = JSON.parse(localStorage.getItem('soms_repair_retry') || '{}') || {}; }catch(e){ return; }
+    if(st.date !== _today) return;
+    st.count = Math.max(0, (st.count || 0) - 1);
+    try{ localStorage.setItem('soms_repair_retry', JSON.stringify(st)); }catch(e){}
   },
 
   // v20260928 游标字符串：必须与云端 updated_at 的**存储格式一致**（空格分隔、无时区后缀的 UTC 值）。
@@ -2930,32 +3003,52 @@ const DB = {
   // 最新订单永远不在结果里（2026-10-15 两单反复提示漏单、补拉不回的根因）。
   // baseQuery：已含 select/order/过滤条件的查询构建器（supabase-js 构建器不可变，可反复链 .range）；
   // 按 range 分页循环拉全，单页不足 pageSize 即结束；硬上限 50 页（5 万行）防失控。
+  // v2026122206：偶发网络抖动/超时自愈。此前任一页 30s 未响应 → 整个补拉直接失败，
+  // 表现为「订单拉不到 / 补拉失败：云端拉取超时/异常」。只重试超时/网络类错误，
+  // 4xx / 列不存在等确定性错误立即抛出，不浪费流量；成功页零额外请求。
   async _fetchPaged(baseQuery, label, pageSize){
     pageSize = pageSize || 1000;
     const all = [];
     for(let page = 0; page < 50; page++){
-      const { data, error } = await withTimeout(
-        baseQuery.range(page * pageSize, (page + 1) * pageSize - 1),
-        30000, label + '#p' + (page + 1));
-      if(error) throw error;
-      const rows = data || [];
+      let rows = null;
+      for(let attempt = 0; attempt <= 2; attempt++){
+        try{
+          const { data, error } = await withTimeout(
+            baseQuery.range(page * pageSize, (page + 1) * pageSize - 1),
+            30000, label + '#p' + (page + 1) + (attempt ? '#r' + attempt : ''));
+          if(error) throw error;
+          rows = data || [];
+          break;
+        }catch(e){
+          const msg = (e && (e.message || e.msg)) || String(e);
+          const retryable = !/42703|PGRST|column .* does not exist|relation .* does not exist/i.test(msg)
+            && /超时|timeout|fetch|network|ECONN|ETIMEDOUT|aborted|Failed/i.test(msg);
+          if(!retryable || attempt === 2) throw e;
+          await new Promise(function(r){ setTimeout(r, 300 * (attempt + 1)); });
+        }
+      }
       all.push.apply(all, rows);
       if(rows.length < pageSize) break;
     }
     return all;
   },
 
-  // 返回 true 表示补洞成功；调用方必须仅在成功后才写「已执行」标记，
-  // 否则失败也会留下标记，该设备将永久失去补洞机会（v20260923 正是败在这里）。
-  // v20260911 两阶段压缩：阶段一仅拉 id+updated_at（约几十KB，无 items 重字段），本地比对出
-  // 真正缺失/有更新的单，阶段二再只全量拉这几单（select('*')）。正常运行缺口极少 → 单次 ~20KB，
-  // 不再每次无脑全表 809KB，避免多设备高频补洞打爆免费版 egress。
-  // v2026101601 阶段一/阶段二改走 _fetchPaged 分页拉全——此前单次请求被 1000 行截断，
-  // 索引里永远缺最新订单 → 缺失单判不出来 → 补拉「成功」却永远拉不回（漏单死循环）。
+  // v2026122206 根治「订单拉不到 / 补拉失败：云端拉取超时/异常」：
+  //   ① 阶段二由「>300 单退化全表 5MB」/「单次 in(300) 长 URL」改为每批 100 单分批拉，
+  //      每批独立 30s 超时 + 1 次重试；部分批失败时已成功的批仍落库，不再整盘 return false。
+  //   ② 失败原因写入 DB._lastRepairError（阶段一/阶段二/合并/配额），入口提示具体原因。
+  //   ③ 失败回滚当日配额（_refundRepairRetry），弱网反复重试不会把 admin 50 次配额烧光。
   async repairMissingOrders(tag){
-    if(!window._sbpbClient) return false;
+    this._lastRepairError = '';
+    if(!window._sbpbClient){ this._lastRepairError = '未连接云端'; return false; }
     // 统一限流：所有调用路径（首次补洞 / 每日对账触发）共享「每台设备每天 10 次」配额
     if(!this._canRetryRepairToday()){
+      // v2026122207 P1：区分「成功配额用完」与「失败尝试次数熔断」，后者不能提示"可直接重试"
+      const _rs = (()=>{ try{ return JSON.parse(localStorage.getItem('soms_repair_retry') || '{}') || {}; }catch(e){ return {}; } })();
+      const _lim = this._repairRetryLimit();
+      this._lastRepairError = ((_rs.attempts || 0) >= _lim * 5)
+        ? '今日重试过于频繁（失败尝试次数已达上限），请稍后再试'
+        : '今日补拉成功次数已用完（' + _lim + ' 次），明天再试';
       console.warn('['+(tag||'repair')+'] 补洞今日已达上限，跳过以避免重复全表拉取');
       return false;
     }
@@ -2966,8 +3059,17 @@ const DB = {
         _idx = await this._fetchPaged(
           window._sbpbClient.from('orders').select('id, updated_at').order('created_at', { ascending: true }),
           'repairMissingOrdersIdx');
-      }catch(_idxE){ return false; }
-      if(!Array.isArray(_idx)) return false;
+      }catch(_idxE){
+        this._lastRepairError = '阶段一索引拉取失败：' + ((_idxE && _idxE.message) || _idxE);
+        console.warn('['+(tag||'repair')+'] '+this._lastRepairError);
+        this._refundRepairRetry();
+        return false;
+      }
+      if(!Array.isArray(_idx)){
+        this._lastRepairError = '阶段一索引返回异常';
+        this._refundRepairRetry();
+        return false;
+      }
 
       const _localNow = this.get('orders', []) || [];
       const _exclude = new Set(this.get('_deletedOrderIds', []) || []);
@@ -2990,26 +3092,33 @@ const DB = {
         if(ct > lt) _needIds.push(r.id);
       });
 
-      // 阶段二：只拉缺口单的全量数据；缺口过大（全新安装/长期离线）退化为全表，避免 in() 超长 URL
+      // 阶段二：按 100 单分批拉全量数据。旧实现 >300 单就整表拉 5MB、或单次 in(300) 拼长 URL，
+      // 任一超时整个补拉归零；分批后单批失败只影响该批，其余照常落库，下次对账自然重试失败批。
+      const _BATCH = 100;
       let _gapFilled = [];
-      if(_needIds.length){
-        if(_needIds.length > 300){
-          // v2026101601：全表退化分支同样改分页拉全（此前同样被 1000 行截断）
-          let _all;
+      let _gapFailed = 0;
+      for(let _bi = 0; _bi < _needIds.length; _bi += _BATCH){
+        const _ids = _needIds.slice(_bi, _bi + _BATCH);
+        let _rows = null;
+        for(let _at = 0; _at <= 1; _at++){
           try{
-            _all = await this._fetchPaged(
-              window._sbpbClient.from('orders').select('*').order('created_at', { ascending: true }),
-              'repairMissingOrders');
-          }catch(_err){ return false; }
-          if(!Array.isArray(_all) || !_all.length) return false;
-          _gapFilled = this._toCamel(_all);
-        } else {
-          const { data: _gap, error: _err } = await withTimeout(
-            window._sbpbClient.from('orders').select('*').in('id', _needIds),
-            30000, 'repairMissingOrdersGap');
-          if(_err || !Array.isArray(_gap)) return false;
-          _gapFilled = this._toCamel(_gap);
+            const { data: _gap, error: _err } = await withTimeout(
+              window._sbpbClient.from('orders').select('*').in('id', _ids),
+              30000, 'repairMissingOrdersGap#b' + (_bi / _BATCH + 1) + (_at ? '#r' : ''));
+            if(_err || !Array.isArray(_gap)) throw (_err || new Error('返回数据异常'));
+            _rows = _gap; break;
+          }catch(_ge){
+            if(_at === 1){ _gapFailed++; console.warn('[repair] 第 '+(_bi/_BATCH+1)+' 批补拉失败:', (_ge && (_ge.message||_ge.msg)) || _ge); }
+            else { await new Promise(function(r){ setTimeout(r, 300); }); }
+          }
         }
+        if(Array.isArray(_rows)) _gapFilled.push.apply(_gapFilled, this._toCamel(_rows));
+      }
+      if(_needIds.length && !_gapFilled.length){
+        this._lastRepairError = '阶段二 ' + _needIds.length + ' 单全部拉取失败（' + _gapFailed + ' 批超时/异常），可直接重试';
+        console.warn('['+(tag||'repair')+'] '+this._lastRepairError);
+        this._refundRepairRetry();
+        return false;
       }
 
       // v2026111104 复活裁定（治死循环）：补拉回的缺口单里，若云端是活跃行（_deleted≠true）且
@@ -3044,16 +3153,21 @@ const DB = {
         if(di >= 0 && (localDelAt === null || cut > localDelAt)){ _delIds.splice(di, 1); _revived++; }
       });
       if(_revived){ try{ this.set('_deletedOrderIds', _delIds); }catch(e){} }
-      const _merged = this._mergeById(_localNow, _gapFilled, _delIds, 'orders');
+      // v2026122207 P1：本处是第 5 处云端落库旁路，落库前同样过保护收口
+      // （localHint 传 _localNow，避免再对 orders 近 1MB 缓存做整表 JSON.parse）
+      const _merged = this._guardPendingPushRows('orders', this._mergeById(_localNow, _gapFilled, _delIds, 'orders'), _localNow);
       localStorage.setItem('soms_orders', JSON.stringify(_merged));
       // 游标取云端全域最大 updatedAt，但封顶为当前时间-60s（v20260926 修复：此前直接用最大值会落到未来，
       // 导致之后 gte(updated_at, 未来) 恒空 → 新订单同步不到，表现为「订单突然消失」）
       const _m = this._safeCursorFrom(_cursorRows, 'updatedAt');
       if(_m) this._setIncTs(_m);
-      console.warn('['+(tag||'repair')+'] 订单补洞完成：本地', (_localNow||[]).length, '条 →', _merged.length, '条（补拉', _needIds.length, '单', (_revived ? '，复活被陈旧墓碑误删 ' + _revived + ' 单' : '') + '）');
+      this._lastRepairError = _gapFailed ? ('仍有 ' + _gapFailed + ' 批补拉失败，下次同步自动重试') : '';
+      console.warn('['+(tag||'repair')+'] 订单补洞完成：本地', (_localNow||[]).length, '条 →', _merged.length, '条（补拉', _needIds.length, '单', (_gapFailed ? '，失败 ' + _gapFailed + ' 批' : ''), (_revived ? '，复活被陈旧墓碑误删 ' + _revived + ' 单' : '') + '）');
       return true;
     }catch(e){
+      this._lastRepairError = '补洞异常：' + ((e && e.message) || e);
       console.warn('['+(tag||'repair')+'] 订单补洞失败:', e && e.message);
+      this._refundRepairRetry();
       return false;
     }
   },
@@ -3137,7 +3251,7 @@ const DB = {
         //   根因：① 客户端时钟偏差导致 ct > mt 误判云端更新；
         //         ② afterWriteRefresh 350ms 比 syncOrdersNow 的 upsert RTT 短，回拉的云端副本是飞行中的旧版。
         //   这两道保护叠加在原有 lockActive 之上，与之正交，不影响 lockActive 已覆盖的多端协作场景。
-        if(_isWriteLocked(r.id)){
+        if(_isWriteLocked(r.id) || (keyName === 'orders' && typeof _hasPendingPush === 'function' && _hasPendingPush('orders', r.id))){
           if(_orderItemHasLockdownMismatch(lr, r)) return; // 本地已下单、云端回到待下单 → 拒收，等云端 upsert 落地
           // v2026081415 关键修复：写锁窗口内也执行「状态单向流转保护」。
           // 窗口保留的是本地字段（损耗/单号/编辑内容），但状态必须取本地与云端中 rank 更高者。
@@ -3516,7 +3630,13 @@ const DB = {
     (cloud || []).forEach(function(r){ if(r && r.id != null) cloudById[r.id] = r; });
     const result = [];
     const inWriteLock = (keyName === 'orders' && typeof _isWriteLocked === 'function')
-      ? function(id){ try{ return _isWriteLocked(id); }catch(e){ return false; } }
+      ? function(id){
+          try{
+            if(_isWriteLocked(id)) return true;
+            // v2026122204：本地改动尚未成功上云期间，与写锁窗口同等保护（不再受 10 秒 TTL 限制）
+            return typeof _hasPendingPush === 'function' && _hasPendingPush('orders', id);
+          }catch(e){ return false; }
+        }
       : function(){ return false; };
     // 云端有的行：直接用云端值；写锁窗口内保留本地
     (cloud || []).forEach(function(r){
@@ -3625,6 +3745,8 @@ const DB = {
             });
           }
           // 写回本地缓存为合并后的全集（users 不写密码哈希；customers 剔除合并墓碑，避免残留本地成为脏行源复活）
+          // v2026122205：手动全量同步落库前，保留本端「未成功上云」的行（随后整表 upsert 会把它们推上云）
+          data = this._guardPendingPushRows(key, data, local);
           localStorage.setItem('soms_' + key, JSON.stringify(key === 'users' ? this._scrubUserPasswords(data) : (key === 'customers' ? _filterMergedCustomers(data) : data)));
         }
       }catch(e){
@@ -4013,7 +4135,7 @@ const DB = {
     if(!dirty || !dirty.length){ return; }
     const local = this.get(key, []) || [];
     const rows = local.filter(function(r){ return r && dirty.indexOf(String(r.id)) >= 0; });
-    if(!rows.length){ this._clearDirty(key, dirty); return; }
+    if(!rows.length){ this._clearDirty(key, dirty); if(typeof _releasePendingPush === 'function'){ try{ _releasePendingPush(key, dirty); }catch(e){} } return; }
     let snakeData = this._toSnake(rows);
     if(key === 'products'){
       // 含 updated_at：让商品修改刷新云端 updated_at，使其他设备增量拉取能捕获
@@ -4273,6 +4395,8 @@ const DB = {
         }
       }
       this._clearDirty(key, dirty);
+      // v2026122204：脏行真正 upsert 成功才解除保护；失败时保留，云端旧副本继续被拦在门外
+      if(typeof _releasePendingPush === 'function'){ try{ _releasePendingPush(key, dirty); }catch(e){} }
     }catch(e){
       console.warn('上推脏行 ['+key+'] 失败:', e.message);
       throw e;
@@ -6725,6 +6849,40 @@ const ORDER_WRITE_LOCK_TTL_MS = 10 * 1000; // 显式写入拉取锁窗口：mark
                                           //   本窗口期内无视云端覆盖；同时配合 A 套"items[i].ordered 单向流转保护"在窗口内锁死"已下单"按钮。
 
 // 显式写入拉取锁：在显式写入订单的状态字段时调用，窗口内 _mergeById 对该订单 ID 强本地优先
+// ===== v2026122204/2205：未上云改动保护（根治「填了单号/选了发货仓/新建售后采购单，过一会就没了」）=====
+// 根因复盘：DB.set 非云端写入只靠后台 fire-and-forget 推脏行 + 10 秒写锁窗口；一旦推送失败或超时
+// （页面右上角「同步失败」），本地改动仍未上云，写锁过期后任何云端拉取（增量/全量/单条/写后重拉）
+// 拿到的都是云端旧副本，_mergeById / _mergeAdminCloudPriority 会整行覆盖本地 → 改动凭空消失；
+// 更糟的是脏标记还在，随后把「洗回去的空值」反向 upsert 上云，把别人看到的值也清掉。
+// v2026122205 扩展：aftersales/purchases 等表还额外受 pullTableAuthoritative 的「删除传播」影响——
+// 云端没有本地新建行且超过 30 秒宽限期，就直接把该行从 merged 里过滤掉并旁路 DB.set 落库，
+// 表现为「提交成功但列表里找不到」。现保护按表分桶，同时豁免删除传播、收口所有云端落库路径。
+// 治法：非云端来源的写入把脏行 id 记进 _pendingPushRows，只有该批脏行**成功 upsert** 才释放。
+const PENDING_PUSH_GUARD_TTL_MS = 30 * 60 * 1000; // 兜底上限：异常卡死时最长保护 30 分钟，避免永久屏蔽他端更新
+const PENDING_PUSH_TABLES = ['orders','products','customers','aftersales','payments','commissions','suppliers','purchases','stock_logs'];
+window._pendingPushRows = window._pendingPushRows || {}; // { table: { id: 首次标记时间 } }
+function _pendingPushBucket(table){
+  if(PENDING_PUSH_TABLES.indexOf(table) < 0) return null;
+  const all = window._pendingPushRows || (window._pendingPushRows = {});
+  return all[table] || (all[table] = {});
+}
+function _pinPendingPush(table, ids){
+  const m = _pendingPushBucket(table); if(!m || !ids || !ids.length) return;
+  const t = Date.now();
+  ids.forEach(function(id){ if(id != null && !m[String(id)]) m[String(id)] = t; }); // 保留首次标记时间
+}
+function _releasePendingPush(table, ids){
+  const m = _pendingPushBucket(table); if(!m || !ids || !ids.length) return;
+  ids.forEach(function(id){ if(id != null) delete m[String(id)]; });
+}
+function _hasPendingPush(table, id){
+  const m = _pendingPushBucket(table); if(!m) return false;
+  const k = String(id), t = m[k];
+  if(!t) return false;
+  if(Date.now() - t > PENDING_PUSH_GUARD_TTL_MS){ delete m[k]; return false; }
+  return true;
+}
+
 window._pendingWriteLockIds = window._pendingWriteLockIds || {};
 function _pinWriteLock(orderId, ttlMs){
   if(!orderId) return;
@@ -14223,15 +14381,27 @@ function _pickFirstShipSupplier(){
   pickShipSupplier(ctx.orderId, ctx.itemIndex, window._shipPickFirstId);
 }
 // 落库：把发货仓写成供应商名称（沿用 shipWarehouse 字段，出库/台账无需改造）
-function pickShipSupplier(orderId, itemIndex, supplierId){
+// v2026122203：发货仓/供应商直发必须「先上云再报成功」。
+//   旧实现只靠 DB.set 里的后台 fire-and-forget 推送 + 800ms 防抖；网络慢或失败时改动只留本机，
+//   10 秒写锁窗口一过，afterWriteRefresh / 增量拉取拿到云端旧副本（items 里没有 shipWarehouse），
+//   _mergeAdminCloudPriority 云端优先整行覆盖 → 界面退回「系统默认仓」，用户体感＝「选了 jo 不生效」。
+//   这里立即强制推 orders 脏行（DB.syncTable 走 _pushDirtyRows 只推脏行、不拉云端，安全），成功才报成功。
+async function pickShipSupplier(orderId, itemIndex, supplierId){
   const s = (DB.get('suppliers') || []).find(function(x){ return x.id === supplierId; });
   if(!s){ showToast('供应商不存在，请重新选择', 'error'); return; }
   // 守卫拒绝时不关弹窗、不报成功（如订单已出库且本行原本是系统默认仓）
   if(!saveItemShipWarehouse(orderId, itemIndex, s.name)){ _refreshShipWhCtl(orderId, itemIndex); return; }
   window._shipPickerCtx = null;
   try{ closeModal(); }catch(e){}
+  let ok = false;
+  try{
+    if(window._sbpbClient){ await DB.syncTable('orders'); ok = true; }
+  }catch(e){ ok = false; }
+  if(ok && typeof _pinWriteLock === 'function') _pinWriteLock(orderId); // 覆盖后续 800ms 写后重拉窗口
   _refreshShipWhCtl(orderId, itemIndex);
-  showToast('已设为供应商直发：' + s.name + '（不扣减系统默认仓库存）', 'success', 3000);
+  showToast(ok ? ('已设为供应商直发：' + s.name + '（不扣减系统默认仓库存）')
+               : '⚠️ 发货仓仅存本机、未同步上云，请点「同步到云端」重试',
+            ok ? 'success' : 'error', ok ? 3000 : 7000);
 }
 // 取消/关闭：此时尚未写入任何数据，回滚下拉到打开前的选择
 function closeShipSupplierPicker(){
@@ -15192,35 +15362,55 @@ function doFallbackCopy(text, cnt){
 // v2026122201：物流单号「输入即存」防抖包装。
 // 旧实现只有 onchange（失焦才存），用户填完单号直接点确认弹窗时，blur 与确认回调竞争，
 // 单号还没写进 DB 就被确认回调用旧 orders 覆盖 → 单号消失。改 oninput 即时存（防抖 400ms）+ onblur 兜底。
-let _trackDraftTimer = null;
+// v2026122204：按「订单+商品行」分桶防抖。旧版只有一个全局 timer（key 变量声明了却没用），
+// 多商品订单里连续在两个输入框打字时，前一个待存值会被后一个 clearTimeout 丢掉 → 单号永远存不上。
+const _trackDraftTimers = {};
 function _debounceTrackDraft(orderId, itemIndex, value){
   const key = orderId + '#' + itemIndex;
-  clearTimeout(_trackDraftTimer);
-  _trackDraftTimer = setTimeout(function(){
-    _trackDraftTimer = null;
-    persistTrackingDraft(orderId, itemIndex, value);
+  if(_trackDraftTimers[key]) clearTimeout(_trackDraftTimers[key]);
+  _trackDraftTimers[key] = setTimeout(function(){
+    delete _trackDraftTimers[key];
+    try{ persistTrackingDraft(orderId, itemIndex, value); }catch(e){}
   }, 400);
 }
-function persistTrackingDraft(orderId, itemIndex, value){
-  const orders = DB.get('orders');
-  const idx = orders.findIndex(o => o.id === orderId);
-  if(idx < 0) return;
-  const item = orders[idx].items[itemIndex];
-  if(!item) return;
-  const v = (value || '').trim();
-  if(item.trackingNo === v && (v ? item.expressCompany === detectExpressCompany(v) : true)) return;
-  const auditBeforeTracking = item.trackingNo || '';
-  item.trackingNo = v;
-  item.expressCompany = v ? detectExpressCompany(v) : (item.expressCompany || '');
-  const order = orders[idx];
-  _pinWriteLock(orderId);
-  order.updatedAt = nowStr();
-  DB.set('orders', orders);
-  schedulePushToCloud();
-  // 审计（v2026081414）：失焦即存的单号修改也落审计日志，单号异常时可从云端审计找回
-  try{ logAudit({action:'edit_logistics', targetType:'order', targetId: orderId, targetLabel: order.customerName||'-', before: auditBeforeTracking, after: v, detail: '商品#'+(itemIndex+1)+' 物流单号(失焦即存)'}); }catch(e){}
-  // —— 实时刷新「已填 X/Y 单号」计数，并填满最后一个时弹提示流转状态（避免要手动点保存才变）——
-  try{ refreshAdminTrackCountAndMaybeFlow(orderId, orders, order, idx); }catch(e){}
+function _flushTrackDraft(orderId, itemIndex){
+  const key = orderId + '#' + itemIndex;
+  if(_trackDraftTimers[key]){ clearTimeout(_trackDraftTimers[key]); delete _trackDraftTimers[key]; }
+}
+// v2026122204：落库后强制等推云结果。旧版 DB.set 后只 schedulePushToCloud（800ms 防抖），
+// 推送失败/超时时界面照常显示「已自动保存」，10 秒写锁一过就被云端旧副本洗回空单号，
+// 甚至把空值反向推上云清理掉别人看到的值。现在：成功才刷新计数与流转，失败明确警告并保留本地
+// （配合 _pendingPushOrders 通用保护，云端旧副本在此期间一律不得覆盖本机）。
+async function persistTrackingDraft(orderId, itemIndex, value){
+  try{
+    _flushTrackDraft(orderId, itemIndex);
+    const orders = DB.get('orders');
+    const idx = orders.findIndex(o => o.id === orderId);
+    if(idx < 0) return;
+    const item = orders[idx].items[itemIndex];
+    if(!item) return;
+    const v = (value || '').trim();
+    if(item.trackingNo === v && (v ? item.expressCompany === detectExpressCompany(v) : true)) return;
+    const auditBeforeTracking = item.trackingNo || '';
+    item.trackingNo = v;
+    item.expressCompany = v ? detectExpressCompany(v) : (item.expressCompany || '');
+    const order = orders[idx];
+    _pinWriteLock(orderId);
+    order.updatedAt = nowStr();
+    DB.set('orders', orders);
+    let ok = true;
+    try{ await DB.syncTable('orders'); }catch(e){ ok = false; }
+    if(ok && typeof _pinWriteLock === 'function'){ try{ _pinWriteLock(orderId); }catch(e){} }
+    // 审计（v2026081414）：失焦即存的单号修改也落审计日志，单号异常时可从云端审计找回
+    try{ logAudit({action:'edit_logistics', targetType:'order', targetId: orderId, targetLabel: order.customerName||'-', before: auditBeforeTracking, after: v, detail: '商品#'+(itemIndex+1)+' 物流单号(失焦即存)'}); }catch(e){}
+    if(!ok){
+      showToast('运单号仅存本机、未同步上云，请点「同步到云端」重试', 'warning', 5000);
+      try{ updateAdminTrackBtn(order); }catch(e){}
+      return;
+    }
+    // —— 实时刷新「已填 X/Y 单号」计数，并填满最后一个时弹提示流转状态（避免要手动点保存才变）——
+    try{ refreshAdminTrackCountAndMaybeFlow(orderId, orders, order, idx); }catch(e){}
+  }catch(e){ console.warn('保存物流单号失败:', e && e.message); }
 }
 
 // 管理员查看页：物流单号失焦即存后，实时刷新保存按钮上的「已填 X/Y 单号」计数（仅改按钮文案，不重渲染整页，
