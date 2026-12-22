@@ -26,6 +26,11 @@ if('serviceWorker' in navigator){
      本地文件缺失时才回退 jsDelivr 兜底。 -->
 <script defer src="./libs/bcrypt.min.js" onerror="(function(){var s=document.createElement('script');s.src='https://cdn.jsdelivr.net/npm/bcryptjs@2.4.3/dist/bcrypt.min.js';document.head.appendChild(s);})()"></script>
 <script>
+// v2026122209：本地缓存压缩（lz-string 1.5.0, Unlicense，公有领域）。
+// 订单表达 2233 行时明文缓存约 3.37M 字符（UTF-16 约 6.4MiB），写入新值时旧值+新值叠加
+// 直接击穿浏览器 localStorage 5MB 配额 → setItem 抛 QuotaExceededError → 补拉失败、
+// 填了物流单号也存不下。compressToUTF16 把同一份 JSON 压到约 0.31M 字符（0.59MiB）。
+var _SOMS_LZ=function(){var r=String.fromCharCode,o="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=",n="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+-$",e={};function t(r,o){if(!e[r]){e[r]={};for(var n=0;n<r.length;n++)e[r][r.charAt(n)]=n}return e[r][o]}var i={compressToBase64:function(r){if(null==r)return"";var n=i._compress(r,6,function(r){return o.charAt(r)});switch(n.length%4){default:case 0:return n;case 1:return n+"===";case 2:return n+"==";case 3:return n+"="}},decompressFromBase64:function(r){return null==r?"":""==r?null:i._decompress(r.length,32,function(n){return t(o,r.charAt(n))})},compressToUTF16:function(o){return null==o?"":i._compress(o,15,function(o){return r(o+32)})+" "},decompressFromUTF16:function(r){return null==r?"":""==r?null:i._decompress(r.length,16384,function(o){return r.charCodeAt(o)-32})},compressToUint8Array:function(r){for(var o=i.compress(r),n=new Uint8Array(2*o.length),e=0,t=o.length;e<t;e++){var s=o.charCodeAt(e);n[2*e]=s>>>8,n[2*e+1]=s%256}return n},decompressFromUint8Array:function(o){if(null==o)return i.decompress(o);for(var n=new Array(o.length/2),e=0,t=n.length;e<t;e++)n[e]=256*o[2*e]+o[2*e+1];var s=[];return n.forEach(function(o){s.push(r(o))}),i.decompress(s.join(""))},compressToEncodedURIComponent:function(r){return null==r?"":i._compress(r,6,function(r){return n.charAt(r)})},decompressFromEncodedURIComponent:function(r){return null==r?"":""==r?null:(r=r.replace(/ /g,"+"),i._decompress(r.length,32,function(o){return t(n,r.charAt(o))}))},compress:function(o){return i._compress(o,16,function(o){return r(o)})},_compress:function(r,o,n){if(null==r)return"";var e,t,i,s={},u={},a="",p="",c="",l=2,f=3,h=2,d=[],m=0,v=0;for(i=0;i<r.length;i+=1)if(a=r.charAt(i),Object.prototype.hasOwnProperty.call(s,a)||(s[a]=f++,u[a]=!0),p=c+a,Object.prototype.hasOwnProperty.call(s,p))c=p;else{if(Object.prototype.hasOwnProperty.call(u,c)){if(c.charCodeAt(0)<256){for(e=0;e<h;e++)m<<=1,v==o-1?(v=0,d.push(n(m)),m=0):v++;for(t=c.charCodeAt(0),e=0;e<8;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}else{for(t=1,e=0;e<h;e++)m=m<<1|t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t=0;for(t=c.charCodeAt(0),e=0;e<16;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}0==--l&&(l=Math.pow(2,h),h++),delete u[c]}else for(t=s[c],e=0;e<h;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1;0==--l&&(l=Math.pow(2,h),h++),s[p]=f++,c=String(a)}if(""!==c){if(Object.prototype.hasOwnProperty.call(u,c)){if(c.charCodeAt(0)<256){for(e=0;e<h;e++)m<<=1,v==o-1?(v=0,d.push(n(m)),m=0):v++;for(t=c.charCodeAt(0),e=0;e<8;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}else{for(t=1,e=0;e<h;e++)m=m<<1|t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t=0;for(t=c.charCodeAt(0),e=0;e<16;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1}0==--l&&(l=Math.pow(2,h),h++),delete u[c]}else for(t=s[c],e=0;e<h;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1;0==--l&&(l=Math.pow(2,h),h++)}for(t=2,e=0;e<h;e++)m=m<<1|1&t,v==o-1?(v=0,d.push(n(m)),m=0):v++,t>>=1;for(;;){if(m<<=1,v==o-1){d.push(n(m));break}v++}return d.join("")},decompress:function(r){return null==r?"":""==r?null:i._decompress(r.length,32768,function(o){return r.charCodeAt(o)})},_decompress:function(o,n,e){var t,i,s,u,a,p,c,l=[],f=4,h=4,d=3,m="",v=[],g={val:e(0),position:n,index:1};for(t=0;t<3;t+=1)l[t]=t;for(s=0,a=Math.pow(2,2),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;switch(s){case 0:for(s=0,a=Math.pow(2,8),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;c=r(s);break;case 1:for(s=0,a=Math.pow(2,16),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;c=r(s);break;case 2:return""}for(l[3]=c,i=c,v.push(c);;){if(g.index>o)return"";for(s=0,a=Math.pow(2,d),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;switch(c=s){case 0:for(s=0,a=Math.pow(2,8),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;l[h++]=r(s),c=h-1,f--;break;case 1:for(s=0,a=Math.pow(2,16),p=1;p!=a;)u=g.val&g.position,g.position>>=1,0==g.position&&(g.position=n,g.val=e(g.index++)),s|=(u>0?1:0)*p,p<<=1;l[h++]=r(s),c=h-1,f--;break;case 2:return v.join("")}if(0==f&&(f=Math.pow(2,d),d++),l[c])m=l[c];else{if(c!==h)return null;m=i+i.charAt(0)}v.push(m),l[h++]=i+m.charAt(0),i=m,0==--f&&(f=Math.pow(2,d),d++)}}};return i}();
 const SUPABASE_URL = 'https://daxian-soms-proxy.pages.dev/sb';
 const SUPABASE_KEY = 'sb_publishable_x1lj1wREId-JMCVTqxJG6w_mcBK0j2Q';
 const APP_SECRET = 'soms_2025_secure_access_key_8f3k9q2m';
@@ -334,6 +339,35 @@ let _autoReconcileFailed = {};
 // v2026101104：旧实现 `new Date(s.replace(' ','T'))` 解析不了 Postgres 的「…+00」时区（必须 +00:00），
 // 结果 NaN→0，导致云端 updated_at 恒判为 0 —— 销售改价/改状态后管理员端永远拉不到（见 _parseTsUtc 注释）。
 function _autoReconcileTs(s){ return _parseTsUtc(s); }
+// v2026122208 对账游标：独立于 soms_inc_ts（那个是 orders 增量的 created_at 游标，不能互相污染）。
+// 值格式必须是 _cursorStr 的「空格分隔 UTC naive」YYYY-MM-DD HH:MM:SS —— 云端 updated_at 混存
+// 「2026-12-22 05:35:19.356479+00」与「2026-12-22T04:27:27.366Z」，实测 T/Z 格式作 gte 会拉到 0 行，
+// 只有空格格式能正确命中主流的 +00 行；且 T 格式行字典序恒大于空格游标，不会被漏掉（仅少量重复拉）。
+const RECONCILE_TS_KEY = 'soms_reconcile_ts';
+function _getReconcileCursor(){
+  try{
+    const s = localStorage.getItem(RECONCILE_TS_KEY) || '';
+    if(!s) return '';
+    const t = _autoReconcileTs(s);
+    const cap = Date.now() - 60000;
+    if(!t || t > cap) return '';   // 坏游标/未来值 → 走一次全量基线重建，不把增量窗口毒死
+    return s;
+  }catch(e){ return ''; }
+}
+// 只在本轮对账真正成功（索引拉取成功且无待补 / 待补已拉回）后推进；失败一律不推进，下次自动重试。
+function _advanceReconcileCursor(data){
+  try{
+    let best = 0;
+    (data || []).forEach(function(r){
+      const t = _autoReconcileTs(r && r.updated_at);
+      if(t > best) best = t;
+    });
+    if(!best) return;
+    const cap = Date.now() - 60000;
+    if(best > cap) best = cap;     // 封顶，防云端未来时间戳把游标顶死
+    localStorage.setItem(RECONCILE_TS_KEY, DB._cursorStr(best));
+  }catch(e){}
+}
 async function autoReconcileOrders(){
   if(!window._sbpbClient) return;
   if(!currentUser) return;
@@ -343,6 +377,15 @@ async function autoReconcileOrders(){
   try{
     let q = window._sbpbClient.from('orders').select('id, updated_at').eq('_deleted', false);
     if(!isAdmin && !isOperator) q = q.eq('sales_id', currentUser.id);
+    // v2026122208 已完成的冻结订单不再每轮拉取：对账改 updated_at 游标增量。
+    // 旧实现每 15min 拉全表 id+updated_at 索引（实测 2122 行 167.6KB，其中 93% 是已完成订单），
+    // 96 轮/天 ≈15.7MB/台/天、10 台 ≈157MB/天，与 9/4 事故同量级；而每 15min 实际仅约 1 行变化。
+    // 现在只拉「游标以来有变化」的行；首次/游标丢失/本地缓存空才走一次全量基线建游标。
+    // 历史缺失（游标之前就缺）仍由 checkOrderSyncGap / findOrderGapIds / auditOrderCount /
+    // repairMissingOrders 低频安全网负责，不因游标化丢失；已完成订单被编辑/恢复时 updated_at 刷新照样拉回。
+    const _recTs = _getReconcileCursor();
+    const _hasLocalOrders = (DB.get('orders', []) || []).length > 0;
+    if(_recTs && _hasLocalOrders) q = q.gte('updated_at', _recTs);
     // v2026121001：补分页——orders 已破 1000，原单次 select 只拿最老 1000 条，
     // 第 1001+ 单不进 cloudMap，对账安全网对最新单失效。统一走 DB._fetchPaged。
     let data;
@@ -368,7 +411,7 @@ async function autoReconcileOrders(){
       const changed = (localTs === 0) || (cloudTs > localTs);
       if((missing || changed) && !_autoReconcileFailed[id]) need.push(id);
     });
-    if(!need.length) return;   // 无变化：零额外流量
+    if(!need.length){ _advanceReconcileCursor(data); return; }   // 无变化：推进游标后零额外流量
     // v2026101104：时间戳解析修好后，历史脏时间戳（naive 北京时间串 vs 云端 UTC）会在首轮集中
     // 判成「云端更新」。若一次全拉（实测全表约 731KB）会明显卡顿且短时打爆流量，
     // 故每轮限量 300 单、按云端 updated_at 倒序优先拉最新的，余下留待后续轮次自然收敛。
@@ -397,6 +440,7 @@ async function autoReconcileOrders(){
     rows.forEach(function(o){ byId[o.id] = DB._toCamel(o); });   // 云端优先覆盖
     DB.set('orders', Object.keys(byId).map(function(k){ return byId[k]; }), { fromCloud: true });
     pullIds.forEach(function(id){ _autoReconcileFailed[id] = 0; });
+    _advanceReconcileCursor(data);   // v2026122208：仅拉回成功后推进，失败保留游标下次重试
     // 仅在订单相关页且可见时轻量刷新，让变化立刻可见（复用现有渲染器，不乱刷其他页）
     if(document.visibilityState === 'visible'){
       try{
@@ -1817,7 +1861,7 @@ html{scroll-behavior:smooth}
         <div class="brand-icon">销</div>
         <div>
           <div class="brand-name">销售管理系统</div>
-          <div class="brand-sub">v2026122207</div>
+          <div class="brand-sub">v2026122210</div>
         </div>
       </div>
     </div>
@@ -1974,11 +2018,100 @@ const DB = {
     const self = this;
     if(self._memSweepTimer) return;
     self._memSweepTimer = setTimeout(function(){
-      self._mem = {}; self._memSweepTimer = null;
+      // v2026122209：落盘彻底失败的「仅存内存」条目不能被清掉，否则填了单号立刻跳回旧值
+      const keep = {};
+      try{ Object.keys(self._mem).forEach(function(k){ if(self._mem[k] && self._mem[k].volatile) keep[k] = self._mem[k]; }); }catch(e){}
+      self._mem = keep; self._memSweepTimer = null;
     }, 0);
   },
   _memClear(key){
     try{ if(key != null){ delete this._mem[key]; } else { this._mem = {}; } }catch(e){}
+  },
+
+  // ===== v2026122209：localStorage 配额根治（统一安全落库） =====
+  // 事故复盘：orders 明文缓存 3.37M 字符，setItem 写新值时旧值仍在占空间，新旧双份峰值
+  // 直接击穿 5MB 配额。报错「Failed to execute 'setItem' on 'Storage': Setting the value
+  // of 'soms_orders' exceeded the quota」让 repairMissingOrders 的补洞异常、10 单拉不回来；
+  // 同时 DB.set 落盘失败后清掉内存缓存，刚输入的物流单号下一帧就读回旧值 → 「保存不了」。
+  // 治法：① orders 大表压缩存储（约 9% 体积，可支撑订单量再涨数倍）；② 所有落库统一走
+  // _writeLocal，先 removeItem 再 setItem 消除双份峰值；③ 失败时只清可重建缓存再重试；
+  // ④ 彻底失败也保留内存态并给出可见告警，绝不静默吞掉。
+  _LOCAL_MAGIC: 'SOMSLZ1:',
+  // 小表压缩得不偿失（还增加调试成本），只在大表上启用；阈值 256K 字符。
+  // 线上 orders 约 3.37M 字符远超，明文/压缩两态都由 magic 前缀自动兼容。
+  _LOCAL_MIN_COMPRESS: 262144,
+  _lzOk(){
+    return typeof _SOMS_LZ === 'object' && _SOMS_LZ
+      && typeof _SOMS_LZ.compressToUTF16 === 'function'
+      && typeof _SOMS_LZ.decompressFromUTF16 === 'function';
+  },
+  _readLocalRaw(key){ try{ return localStorage.getItem('soms_'+key); }catch(e){ return null; } },
+  _localEncode(key, json){
+    // 仅 orders 大表启用压缩：其余表体积小巧有不少同域直接读取点，保持明文最稳妥
+    if(key !== 'orders' || !this._lzOk() || json.length < this._LOCAL_MIN_COMPRESS) return json;
+    try{
+      const p = _SOMS_LZ.compressToUTF16(json);
+      return (p && p.length < json.length) ? (this._LOCAL_MAGIC + p) : json;
+    }catch(e){ return json; }
+  },
+  // 解压结果按 raw 缓存：_baseline 在每次 DB.set 都要解码一次，命中后省掉整表解压（约 74ms）
+  _decodeCache: { raw: null, json: null },
+  _localDecode(raw){
+    if(typeof raw !== 'string') return raw;
+    const m = this._LOCAL_MAGIC;
+    if(raw.slice(0, m.length) !== m) return raw;   // 旧版明文缓存，原样兼容
+    try{
+      const dc = this._decodeCache;
+      if(dc.raw === raw) return dc.json;
+      const j = _SOMS_LZ.decompressFromUTF16(raw.slice(m.length)) || raw;
+      this._decodeCache = { raw: raw, json: j };
+      return j;
+    }catch(e){ return raw; }
+  },
+  _evictForQuota(){
+    // 只清「可由云端/操作重建」的缓存，绝不碰待同步队列、订单草稿、商品墓碑、迁移标记
+    let freed = 0;
+    ['soms_audit_log','soms_tracking_cache'].forEach(function(k){
+      try{ const v = localStorage.getItem(k); if(v){ freed += v.length; localStorage.removeItem(k); } }catch(e){}
+    });
+    return freed;
+  },
+  // 统一安全落库：所有云端旁路写入与 DB.set 都必须经过这里
+  _writeLocal(key, rows){
+    let json;
+    try{ json = JSON.stringify(rows); }catch(e){ console.error('[DB] 序列化失败 ['+key+']', e); return false; }
+    const payload = this._localEncode(key, json);
+    const storeKey = 'soms_'+key;
+    let oldRaw = null;
+    try{ oldRaw = localStorage.getItem(storeKey); }catch(e){}
+    const write = function(){
+      // 先释放旧值，避免 setItem 时新旧双份同时占用配额（本次事故的直接放大器）
+      try{ localStorage.removeItem(storeKey); }catch(e){}
+      localStorage.setItem(storeKey, payload);
+    };
+    try{
+      write();
+      this._mem[key] = { raw: payload, arr: rows };
+      return true;
+    }catch(e1){
+      console.warn('[DB] 本地写入失败 ['+key+']：' + ((e1 && e1.message) || e1));
+      this._evictForQuota();
+      try{
+        write();
+        this._mem[key] = { raw: payload, arr: rows };
+        console.warn('[DB] 清理可丢缓存后写入成功 ['+key+']');
+        return true;
+      }catch(e2){
+        // 回滚旧值：绝不能出现「旧值删了、新值又没写进去」导致刷新后本地缓存凭空消失
+        if(oldRaw != null){ try{ localStorage.setItem(storeKey, oldRaw); }catch(e4){} }
+        // 落盘失败也要让本页读到新值（否则填了单号立刻跳回旧值），并给出明确告警
+        this._mem[key] = { raw: payload, arr: rows, volatile: true };
+        const msg = '本地存储空间不足，改动仅存本机内存：' + ((e2 && e2.message) || e2);
+        console.error('[DB] ' + msg);
+        try{ if(typeof showToast === 'function') showToast('本地存储空间不足，改动暂未写入本机缓存，请点「同步到云端」并清理浏览器缓存', 'error', 8000); }catch(e3){}
+        return false;
+      }
+    }
   },
   // 归一化：orders/aftersales 的 JSONB 数组字段统一转真数组 + 售后墓碑标记回落（缓存与基线共用，保证两者形态一致）
   _memDecorate(key, out){
@@ -2003,11 +2136,13 @@ const DB = {
   },
   get(key, def){
     try{
-      const raw = localStorage.getItem('soms_'+key);
+      const raw = this._readLocalRaw(key);
       const c = this._mem[key];
-      if(c && c.raw === raw) return c.arr;          // 命中：同串且未被旁路改写
+      // volatile：落盘彻底失败时本页仍读到新值（告警已提示），不会被旧缓存洗回去
+      if(c && (c.volatile || c.raw === raw)) return c.arr;
       if(!raw) return def !== undefined ? def : [];
-      const out = this._memDecorate(key, JSON.parse(raw));
+      const json = this._localDecode(raw);
+      const out = this._memDecorate(key, JSON.parse(json));
       this._mem[key] = { raw: raw, arr: out };
       this._memSweep();
       return out;
@@ -2018,9 +2153,9 @@ const DB = {
   // 差异恒为 0 → 脏行标记丢失 → 改动只留在本机不上云（这是加缓存最容易踩的坑）。
   _baseline(key){
     try{
-      const raw = localStorage.getItem('soms_'+key);
+      const raw = this._readLocalRaw(key);
       if(!raw) return [];
-      return this._memDecorate(key, JSON.parse(raw)) || [];
+      return this._memDecorate(key, JSON.parse(this._localDecode(raw))) || [];
     }catch(e){ return []; }
   },
   // v2026122204/2205/2207：云端落库前的「未上云改动保护」，按表通用。
@@ -2141,28 +2276,9 @@ const DB = {
         });
       }catch(e){}
     }
-    // v2026100205：本地写入加保护。localStorage 配额满会抛 QuotaExceededError，
-    // 异常若向上冒泡会中断调用方 -> 缓存永远写不进 -> 下次导航仍判定“无缓存”而全量重拉 -> egress 暴涨。
-    // 这里捕获后先清掉最不重要的本地审计日志再重试一次；仍失败也只记日志，绝不中断业务。
-    let _json = null;
-    try{
-      _json = JSON.stringify(val);
-      localStorage.setItem('soms_'+key, _json);
-      this._mem[key] = { raw: _json, arr: val };   // 缓存与存储保持一致，同一渲染周期后续 get 直接命中
-    }catch(e){
-      console.warn('[DB.set] 本地写入失败：' + (((e && e.name) || 'Error') + ' ' + ((e && e.message) || e)));
-      this._memClear(key);
-      try{
-        localStorage.removeItem('soms_audit_log');
-        _json = JSON.stringify(val);
-        localStorage.setItem('soms_'+key, _json);
-        this._mem[key] = { raw: _json, arr: val };
-        console.warn('[DB.set] 已清理本地审计日志后写入成功');
-      }catch(e2){
-        this._memClear(key);
-        console.error('[DB.set] 清理后仍写入失败，本次改动仅存在于内存：' + ((e2 && e2.message) || e2));
-      }
-    }
+    // v2026122209：统一走 _writeLocal（压缩 + 先删后写 + 配额自愈 + 内存态保护）。
+    // 旧实现只清审计日志重试，且失败后 _memClear 会让刚输入的物流单号下一帧读回旧值。
+    this._writeLocal(key, val);
     // 火忘式异步同步到 Supabase
     // audit_log 为本地审计日志，设计上无需跨端传播（见 pushToCloud/pushLocalChanges 注释），
     // 且其表结构/权限易致 upsert 失败并误报“部分数据同步失败（表：audit_log）”，故跳过上云同步。
@@ -2367,22 +2483,58 @@ const DB = {
 
   // 行级脏标记：orders/products 写入时记录「新增/变化」的行 id，供增量上推只 upsert 脏行，
   // 避免全量 upsert 刷新未改行的 updated_at（会让增量查询退化成全量，egress 暴涨）。
-  _getDirty(table){ try{ return JSON.parse(localStorage.getItem('soms_dirty_'+table)||'[]'); }catch(e){ return []; } },
+  // v2026122210：脏行登记不得因配额爆满/写入异常被静默吞掉。旧实现 catch(e){} 空吞，
+  // 一旦 setItem 抛 QuotaExceededError，_pushDirtyRows 就读不到任何脏行，本地新建行永远上不了云，
+  // 是「新建售后/采购单后列表找不到、云端查无此单」的直接放大器。
+  // 治法：内存镜像 _dirtyMem 先落地 + 先删后写消除双份峰值 + 落盘失败保留内存态并告警。
+  _dirtyMem: {},
+  _dirtyMemFallback: {},   // 磁盘写入失败时为 true：此时内存态是本页唯一真相，不可被"磁盘键不存在"抹掉
+  _getDirty(table){
+    const mem = (this._dirtyMem && this._dirtyMem[table]) || [];
+    let raw;
+    try{ raw = localStorage.getItem('soms_dirty_'+table); }
+    catch(e){ return mem.slice(); }
+    // 外部显式清空磁盘键（旧逻辑 / 手动清理 / 既有测试）视为清空脏行，同步废弃内存镜像，
+    // 避免"磁盘已清、内存还留着"导致重复推送；落盘失败态（_dirtyMemFallback）不适用此规则。
+    if(raw == null && !(this._dirtyMemFallback && this._dirtyMemFallback[table])){
+      if(this._dirtyMem) delete this._dirtyMem[table];
+      return [];
+    }
+    try{
+      const disk = JSON.parse(raw || '[]');
+      return Array.from(new Set((Array.isArray(disk) ? disk : []).concat(mem).map(String)));
+    }catch(e){ return mem.slice(); }
+  },
+  _dirtyWrite(table, arr){
+    if(!this._dirtyMem) this._dirtyMem = {};
+    if(!this._dirtyMemFallback) this._dirtyMemFallback = {};
+    const clean = (arr || []).map(String);
+    this._dirtyMem[table] = clean;   // 内存态先落地：落盘失败本页仍推得出去
+    const k = 'soms_dirty_'+table;
+    try{ localStorage.removeItem(k); }catch(e){}
+    try{
+      localStorage.setItem(k, JSON.stringify(clean));
+      delete this._dirtyMemFallback[table];
+    }catch(e){
+      this._dirtyMemFallback[table] = true;
+      console.warn('[DB] 脏行登记落盘失败 ['+table+']，已保留内存态：'+((e && e.message) || e));
+    }
+  },
   _addDirty(table, ids){
     if(!ids || !ids.length) return;
     try{
       const s = new Set(this._getDirty(table));
       ids.forEach(function(id){ if(id != null) s.add(String(id)); });
-      localStorage.setItem('soms_dirty_'+table, JSON.stringify(Array.from(s)));
-    }catch(e){}
+      this._dirtyWrite(table, Array.from(s));
+    }catch(e){ console.warn('[DB] _addDirty 异常 ['+table+']', e); }
   },
   _clearDirty(table, ids){
     if(!ids || !ids.length) return;
     try{
       const rm = new Set(ids.map(function(id){ return String(id); }));
       const left = this._getDirty(table).filter(function(id){ return !rm.has(String(id)); });
-      localStorage.setItem('soms_dirty_'+table, JSON.stringify(left));
-    }catch(e){}
+      this._dirtyWrite(table, left);
+    }catch(e){ console.warn('[DB] _clearDirty 异常 ['+table+']', e); }
   },
 
   // 增量拉取：仅拉 updated_at >= lastTs 的 orders/products（变化的行），与本地合并。
@@ -2410,7 +2562,7 @@ const DB = {
           const _cloudAll = this._toCamel(_all);
           const _localNow = this.get('orders', []);
           const _restored = this._mergeById(_localNow, _cloudAll, this.get('_deletedOrderIds', []), 'orders');
-          localStorage.setItem('soms_orders', JSON.stringify(_restored));
+          this._writeLocal('orders', _restored);
           // 游标取云端最大 updatedAt，但封顶为当前时间（v20260926 修复：原写法直接取最大值会落到未来）
           const _m = this._safeCursorFrom(_cloudAll, this._cursorCamField('orders'));
           if(_m) this._setIncTs(_m);
@@ -2542,7 +2694,7 @@ const DB = {
         }
         // v2026122205：2 分钟增量拉取落库前，保留本端「未成功上云」的行
         merged = this._guardPendingPushRows(t, merged, local);
-        localStorage.setItem('soms_'+t, JSON.stringify(t === 'users' ? this._scrubUserPasswords(merged) : merged));
+        this._writeLocal(t, t === 'users' ? this._scrubUserPasswords(merged) : merged);
         // v20260910：游标 maxTs 按表配置字段取值（products.created_at / orders.updated_at）
         // v20261003：products 游标改按 epoch 时间戳比较推进（根因见 _advanceCursorTs 注释：
         // 字符串字典序会让含 T 的 ISO 值顶替真实最新值，把增量窗口压成 60 秒，商品改价长期不同步）。
@@ -2642,7 +2794,7 @@ const DB = {
           (mergedArr||[]).forEach(function(r){ if(r && r.username && r.password){ _pc[String(r.username).toLowerCase()] = r.password; } });
           if(Object.keys(_pc).length){ localStorage.setItem('soms_pwd_cache', JSON.stringify(_pc)); }
         }catch(e){}
-        localStorage.setItem('soms_'+key, JSON.stringify(key === 'users' ? this._scrubUserPasswords(mergedArr) : mergedArr));
+        this._writeLocal(key, key === 'users' ? this._scrubUserPasswords(mergedArr) : mergedArr);
         return mergedArr;
       }
       // 关键修复（v202608251806）：管理员端对 orders 表采用「云端优先硬覆盖」合并；
@@ -2692,7 +2844,7 @@ const DB = {
       }
       // v2026122205：全量加载落库前，保留本端「未成功上云」的行，防云端旧副本整行覆盖
       merged = this._guardPendingPushRows(key, merged, local);
-      localStorage.setItem('soms_'+key, JSON.stringify(key === 'users' ? this._scrubUserPasswords(merged) : merged));
+      this._writeLocal(key, key === 'users' ? this._scrubUserPasswords(merged) : merged);
       return merged;
     }catch(e){
       console.warn('从 Supabase 加载 ['+key+'] 失败:', e.message);
@@ -2817,7 +2969,7 @@ const DB = {
       }
       // v2026122205：权威拉取落库前，保留本端「未成功上云」的行（此处旁路 DB.set，必须单独收口）
       merged = this._guardPendingPushRows(key, merged, local);
-      localStorage.setItem('soms_'+key, JSON.stringify(key === 'users' ? this._scrubUserPasswords(merged) : merged));
+      this._writeLocal(key, key === 'users' ? this._scrubUserPasswords(merged) : merged);
       if(key === 'products') window._lastCloudProducts = cloud || [];
       return merged;
     }catch(e){
@@ -2850,7 +3002,7 @@ const DB = {
       const cloudMerged = (merged || [])[0];
       const next = (local || []).map(function(o){ return (o && o.id === orderId && cloudMerged) ? cloudMerged : o; });
       if(cloudMerged && !next.some(function(o){ return o && o.id === orderId; })) next.push(cloudMerged);
-      localStorage.setItem('soms_orders', JSON.stringify(next));
+      this._writeLocal('orders', next);
       return cloudMerged || cloud;
     }catch(e){
       console.warn('按 id 拉取订单失败 ['+orderId+']:', e.message);
@@ -3156,7 +3308,7 @@ const DB = {
       // v2026122207 P1：本处是第 5 处云端落库旁路，落库前同样过保护收口
       // （localHint 传 _localNow，避免再对 orders 近 1MB 缓存做整表 JSON.parse）
       const _merged = this._guardPendingPushRows('orders', this._mergeById(_localNow, _gapFilled, _delIds, 'orders'), _localNow);
-      localStorage.setItem('soms_orders', JSON.stringify(_merged));
+      this._writeLocal('orders', _merged);
       // 游标取云端全域最大 updatedAt，但封顶为当前时间-60s（v20260926 修复：此前直接用最大值会落到未来，
       // 导致之后 gte(updated_at, 未来) 恒空 → 新订单同步不到，表现为「订单突然消失」）
       const _m = this._safeCursorFrom(_cursorRows, 'updatedAt');
@@ -3747,7 +3899,7 @@ const DB = {
           // 写回本地缓存为合并后的全集（users 不写密码哈希；customers 剔除合并墓碑，避免残留本地成为脏行源复活）
           // v2026122205：手动全量同步落库前，保留本端「未成功上云」的行（随后整表 upsert 会把它们推上云）
           data = this._guardPendingPushRows(key, data, local);
-          localStorage.setItem('soms_' + key, JSON.stringify(key === 'users' ? this._scrubUserPasswords(data) : (key === 'customers' ? _filterMergedCustomers(data) : data)));
+          this._writeLocal(key, key === 'users' ? this._scrubUserPasswords(data) : (key === 'customers' ? _filterMergedCustomers(data) : data));
         }
       }catch(e){
         console.warn('合并云端数据失败，改用本地数据 ['+key+']:', e.message);
@@ -4625,7 +4777,7 @@ const DB = {
       });
       (cloud || []).forEach(function(c){ if(c && c._deleted === true) _ensureTomb(c); });
     }
-    localStorage.setItem('soms_orders', JSON.stringify(merged));
+    this._writeLocal('orders', merged);
     return merged;
   },
 
@@ -22929,7 +23081,7 @@ function _asLossPeriodHint(isLinked, order, asRec){
 }
 
 // 提交售后（含损耗金额 + 利润联动扣减；销售提交时损耗为0，由管理员后续补充）
-function submitAftersale(){
+async function submitAftersale(){
   const isAdmin = currentUser.role === 'admin';
   const newType = window._asNewType || 'order';
   const reasonEl = document.getElementById('aftersaleReason');
@@ -22999,8 +23151,24 @@ function submitAftersale(){
   // v2026102101：reason 同步备份进 _afterMeta——售后原因此前是唯一没有跨端保护的售后业务字段，
   // 整行 LWW 竞态下若旧副本（reason 空）胜出，云端顶层 reason 被清空后无源可补。与备注/单号同机制防丢。
   newAS.items[0]._afterMeta = { remark: newAS.remark || '', trackingNo: newAS.trackingNo || '', reason: newAS.reason || '', createdAt: newAS.createdAt || nowStr() };
+  // ===== v2026122210：新建售后「提交即可见、上云才报成功」根治 =====
+  // 旧链路只靠 DB.set 后台 fire-and-forget 推脏行 + 800ms 防抖：一旦本机存储配额爆满，
+  // DB.set 落盘失败会清掉内存缓存、脏行登记又静默失败，结果是提示「提交成功」但本页列表
+  // 读回旧值、云端也一条都没收到 —— 表现就是「新建售后找不到已新建的单子」。
+  // 治法：① 落库后先清筛选并立刻重绘，本页不等网络就能看到新单；② 立即 await 推脏行，
+  // 只有成功才提示成功，失败明确告知「仅存本机」并保留防抖兜底；③ 脏行登记不再静默丢（见 _dirtyWrite）。
   DB.set('aftersales', aftersales);
-  if(typeof schedulePushToCloud === 'function') schedulePushToCloud();
+  closeModal();
+  // 新建成功后清除可能挡住新单的列表筛选（日期/负责人/来源/关键词/状态Tab），
+  // 否则用户停留在旧筛选条件下，新单不在可见集合里，会误判为「新建的单子找不到」。
+  window._asStart = ''; window._asEnd = ''; window._asOwner = ''; window._asSourceType = '';
+  window._aftersaleKeyword = ''; window._aftersaleTab = 'all';
+  renderAftersales();
+  let _asPushed = false;
+  try{
+    if(window._sbpbClient){ await DB.syncTable('aftersales'); _asPushed = true; }
+  }catch(e){ console.warn('[售后] 新建工单推送失败', e); _asPushed = false; }
+  if(typeof schedulePushToCloud === 'function') schedulePushToCloud(); // 失败时防抖兜底继续重试
 
   // 财务联动：仅「关联订单」售后才扣减原订单利润；无订单客户售后损耗独立记录，不联动任何订单
   if(newType === 'order' && isAdmin && loss > 0){
@@ -23009,16 +23177,19 @@ function submitAftersale(){
     if(oIdx >= 0){
       _setOrderAfterSaleLoss(orders[oIdx], (orders[oIdx].afterSaleLoss || 0) + loss);
       DB.set('orders', orders);
+      try{ if(window._sbpbClient && _asPushed) await DB.syncTable('orders'); }catch(e){}
     }
-    showToast('售后已创建，已扣减原订单利润 '+money(loss)+' 元'+(oIdx>=0 ? _asLossPeriodHint(true, orders[oIdx], newAS) : '（未找到关联订单）'),'success');
+    showToast((_asPushed ? '售后已创建，已扣减原订单利润 ' : '⚠️ 售后仅存本机、未同步上云，请点「同步到云端」重试；已扣减原订单利润 ')
+      + money(loss) + ' 元' + (oIdx>=0 ? _asLossPeriodHint(true, orders[oIdx], newAS) : '（未找到关联订单）'),
+      _asPushed ? 'success' : 'error', _asPushed ? 3000 : 7000);
   }else if(isAdmin && loss > 0){
-    showToast('售后已创建，损耗 '+money(loss)+' 元'+_asLossPeriodHint(false, null, newAS),'success');
+    showToast((_asPushed ? '售后已创建，损耗 ' : '⚠️ 售后仅存本机、未同步上云，请点「同步到云端」重试；损耗 ')
+      + money(loss) + ' 元' + _asLossPeriodHint(false, null, newAS),
+      _asPushed ? 'success' : 'error', _asPushed ? 3000 : 7000);
   }else{
-    showToast('售后已提交，等待管理员处理','success');
+    showToast(_asPushed ? '售后已提交，等待管理员处理' : '⚠️ 售后仅存本机、未同步上云，请点「同步到云端」重试',
+      _asPushed ? 'success' : 'error', _asPushed ? 3000 : 7000);
   }
-  closeModal();
-  schedulePushToCloud();
-  renderAftersales();
 }
 
 // 编辑售后（弹窗，可修改损耗后重新核算利润）
